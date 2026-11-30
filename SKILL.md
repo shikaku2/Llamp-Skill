@@ -59,7 +59,15 @@ One `### name` section, one field per line. Keep the field names exactly:
 ## The optional CLI
 
 `bin/llamp-index` is deterministic bookkeeping only — no model calls, stdlib only:
-`list check review add update selftest envs`. It exists so the index cannot accumulate typos (it
-refuses to index a `bin` or `selftest` path that is not there, and rewrites sections rather than
-regenerating prose). Nothing here requires it: hand-editing `llamp.md` is a valid workflow, and a
+`list check review add update selftest envs install seed`. It exists so the index cannot accumulate
+typos (it refuses to index a `bin` or `selftest` path that is not there, and rewrites sections rather
+than regenerating prose). Nothing here requires it: hand-editing `llamp.md` is a valid workflow, and a
 failing probe is the real safety net.
+
+- **`install`** wires a machine: appends the AGENTS.md blurb (idempotent), symlinks the skill and the
+  lane into `~/.agents/`, keeps `venvs/` a real directory, and prints `CONFLICT` instead of touching
+  anything that already exists. Run `install --dry-run` first.
+- **`seed`** bootstraps a machine that has already been used: it reads the harness session DB for every
+  script the model ever wrote, ranked by derivation cost, and marks each `NEW` or `UPDATE <existing>`.
+  The DB knows what was *written*, not what is *general* — so seed hands the judgement over (a triage
+  prompt, or `--llm '<cmd>'` with candidates on stdin) and never writes the index itself.

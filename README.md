@@ -17,13 +17,46 @@ things together:
 
 No runtime, no dependency, no service. **llamp is markdown plus the programs it points at.**
 
-## Install
+## Install — recommended: let the CLI wire the machine
 
 ```bash
-git clone https://github.com/shikaku2/Llamp-Skill.git llamp
-# as a skill for any harness that reads .agents/skills:
-cp -r llamp ~/.agents/skills/llamp          # or symlink it
+git clone https://github.com/shikaku2/Llamp-Skill.git ~/apps/llamp
+python3 ~/apps/llamp/bin/llamp-index install --dry-run   # see exactly what it would do
+python3 ~/apps/llamp/bin/llamp-index install              # do it
 ```
+
+`install` appends the AGENTS.md blurb (idempotent — a machine that already has it reports `ok`, it
+never duplicates), symlinks the skill into `~/.agents/skills/llamp/SKILL.md` and the lane into
+`~/.agents/llamp/`. **They are symlinks: one copy of every file, so index edits are commits in the
+checkout and a peer's pull is your update.** `venvs/` is created as a *real* directory, because
+environments never travel. A target that exists and is not that link prints `CONFLICT` and is left
+alone until `--force`. Verify with `llamp-index selftest`.
+
+Doing it by hand is still fine — point your harness at `SKILL.md`, keep `llamp.md` where you like.
+
+## Seeding a machine that has already been used
+
+A lane on a box that has been worked on for a month should not start empty: the derivations already
+happened, and the session logs know about them. `seed` mines the harness session DB for every script
+it ever wrote, ranked by derivation cost (`bytes × times touched`), and cross-checks each against the
+index for `NEW` vs `UPDATE`:
+
+```bash
+llamp-index seed --top 25
+llamp-index seed --db ~/.local/share/opencode/opencode.db --json
+llamp-index seed --llm 'your-cli-model'    # candidates arrive as JSON on stdin
+```
+
+Three honest limits, printed by the tool itself:
+
+- **One harness implemented.** OpenCode's DB (`session_part` tool rows: `write`, `edit`, and shell
+  commands that redirect a heredoc into a `.py`/`.sh`) is read. Other harnesses are pending — pass
+  `--db` for any SQLite store with that shape, or fall back to the scratch sweep (`review`).
+- **The DB knows what was written, not what is general.** Without `--llm`, seed prints a triage prompt
+  and draft `add` lines with `<FILL …>` holes for a model to fill; with `--llm`, the model's `what`/`when`
+  lines are shown as suggestions and **still never written**. Seeding is a gate, not an autocommit.
+- **`git-tracked` candidates are flagged.** They are already versioned, so indexing them is for *discovery*;
+  untracked scratch is the urgent case, because the scratch clock (7 d here) is running on it.
 
 Then read `SKILL.md` — it carries the pre-task hook (screen the task against the index) and the
 post-task hook (sweep scratch for a script worth promoting).

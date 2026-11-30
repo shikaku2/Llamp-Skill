@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -81,6 +82,29 @@ def score(e: dict, q_toks: set) -> float:
     s += 2.0 * len(q & set(toks(e.get("when", ""))))
     s += 1.0 * len(q & set(toks(e.get("what", ""))))
     return s
+
+
+def _doc_of(text: str, limit: int = 110) -> str:
+    """A program's own one-line description: the first docstring, or the first comment that is
+    not a shebang (matching `#!/usr/bin/env bash` as the doc was how `.sh` entries read wrong)."""
+    body = "\n".join(text.splitlines()[1:]) if text.startswith("#!") else text
+    m = re.search(r'"""(.*?)"""', body, re.S) or re.search(r"^#\s*(.+)$", body, re.M)
+    return " ".join(m.group(1).split())[:limit] if m else ""
+
+
+def _git_tracked(path: str) -> bool:
+    """Is this path maintained source in a repo? Seed flags it rather than hiding it: a tracked
+    program is usually already versioned and reviewed, so registering it is about *discovery*,
+    while an untracked scratch script is about *survival* — the clock is running on those."""
+    p = Path(path)
+    if not p.exists():
+        return False
+    try:
+        r = subprocess.run(["git", "-C", str(p.parent), "ls-files", "--error-unmatch", str(p)],
+                           capture_output=True, text=True, timeout=20)
+    except Exception:
+        return False
+    return r.returncode == 0
 
 
 def coding_density(text: str) -> int:
@@ -181,10 +205,7 @@ def cmd_review(a) -> int:
                 continue
             if p in known:
                 continue
-            doc = ""
-            m = re.search(r'"""(.*?)"""', head, re.S) or re.search(r"^#\s*(.+)$", head, re.M)
-            if m:
-                doc = " ".join(m.group(1).split())[:110]
+            doc = _doc_of(head)
             c_toks = set(toks(p.stem)) | set(toks(doc))
             # key= only: comparing the (score, entry) tuples directly raises TypeError
             # when two entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
@@ -392,7 +413,268 @@ def cmd_envs(a) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- install
+
+
+BLURB_MARKER = "## llamp: programs that already exist"
+BLURB = """
+
+## llamp: programs that already exist
+
+Before writing ANY script, run `~/.agents/llamp/bin/llamp-index check "<task text>"` — if it
+names an llamp, use that bin (and read its `--help`) instead of re-deriving code. `gguf-sections`
+is the standing example (registered as an *external* llamp bin, never copied). After a task, `llamp-index
+review` lists scratch scripts that outlived their task; promote deliberately with `llamp-index add`/`update`,
+**preferring extension of an existing bin over a new one**, and run `llamp-index selftest` before trusting
+one (`STALE` = do not use). The lane has no runtime: it is markdown plus the programs it points at, and
+`bin/llamp-index` is optional bookkeeping. Skill: `llamp`.
+"""
+
+
+def cmd_install(a) -> int:
+    """Wire this checkout into a machine: the AGENTS.md blurb, the skill, the lane's symlinks.
+
+    Idempotent and never destructive: a target that already matches is `ok`, a target that exists
+    with different content is `CONFLICT` and is left alone unless `--force`. Everything here is a
+    symlink into the repo, so there is one copy of each file and edits to the index are commits.
+    """
+    repo = HERE
+    lane = Path(os.path.expanduser(a.lane))
+    skills = Path(os.path.expanduser(a.skills))
+    agents_md = Path(os.path.expanduser(a.agents_md))
+    actions = []
+
+    links = [(skills / "llamp" / "SKILL.md", repo / "SKILL.md"),
+             (lane / "llamp.md", repo / "llamp.md"),
+             (lane / "bin" / "llamp-index", repo / "bin" / "llamp-index"),
+             (lane / "venvs" / "README.md", repo / "venvs" / "README.md")]
+    # probes are linked one file at a time: a directory link would have to be replaced
+    # destructively when a machine already has its own selftests dir, and file links cost nothing
+    for probe in sorted((repo / "selftests").glob("*")):
+        links.append((lane / "selftests" / probe.name, probe))
+
+    # venvs first: it must be a REAL directory (environments never travel), and the README link
+    # below would otherwise create it as a side effect of mkdir -p
+    venvs = lane / "venvs"
+    if venvs.is_symlink() or not venvs.is_dir():
+        if a.dry_run:
+            actions.append(f"MKDIR    {venvs} (a REAL dir: environments never travel)")
+        else:
+            if venvs.is_symlink():
+                venvs.unlink()
+            venvs.mkdir(parents=True, exist_ok=True)
+            actions.append(f"MKDIR    {venvs} (real dir, not a link)")
+    else:
+        actions.append(f"ok       {venvs} (real dir)")
+
+    for target, source in links:
+        if not source.exists():
+            actions.append(f"MISSING  repo file absent: {source}")
+            continue
+        if target.is_symlink() and os.path.realpath(target) == os.path.realpath(source):
+            actions.append(f"ok       {target} (already linked)")
+            continue
+        if target.exists():
+            if not a.force:
+                actions.append(f"CONFLICT {target} exists and is not this link \u2013 not touched "
+                               f"(--force to replace)")
+                continue
+            target.unlink()
+        if a.dry_run:
+            actions.append(f"LINK     {target} -> {source}")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(source)
+        actions.append(f"LINKED   {target} -> {source}")
+
+    if agents_md.exists():
+        body = agents_md.read_text(encoding="utf-8", errors="ignore")
+        if BLURB_MARKER in body:
+            actions.append(f"ok       blurb already in {agents_md}")
+        elif a.dry_run:
+            actions.append(f"APPEND   blurb to {agents_md} ({len(BLURB)} chars)")
+        else:
+            agents_md.write_text(body.rstrip() + "\n" + BLURB, encoding="utf-8")
+            actions.append(f"APPENDED blurb to {agents_md}")
+    else:
+        actions.append(f"MISSING  {agents_md} \u2013 create it first, or point --agents-md elsewhere")
+
+    print("\n".join(actions))
+    print(f"\n{'(dry run: nothing written)' if a.dry_run else 'done'} \u2013 verify with: "
+          f"{lane}/bin/llamp-index selftest")
+    return 0
+
+
+# --------------------------------------------------------------------------- seed
+
+DB_PROBES = ("~/.local/share/opencode/opencode.db",)
+WRITE_RE = re.compile(r"(?:cat|printf|echo)[^|>;]*>\s*['\"]?([^\s'\"|]+)\.(py|sh)\b")
+TEE_RE = re.compile(r"\btee\s+['\"]?([^\s'\"|]+)\.(py|sh)\b")
+
+
+def _session_map(con) -> dict:
+    out = {}
+    try:
+        for sid, title, slug, d in con.execute(
+                "select id, coalesce(title,''), coalesce(slug,''), coalesce(directory,'') from session_v2"):
+            out[sid] = (title or slug or "", d)
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def _db_candidates(db: Path, since_ms: int, top: int) -> list:
+    """Every program path this harness ever wrote a script to, ranked by derivation cost.
+
+    Three sources inside the DB: `write` parts (path + content), `edit` parts (path only), and
+    `shell` parts whose command redirects a heredoc into a script (path only \u2013 content is
+    not recoverable, which is flagged rather than guessed).
+    """
+    con = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
+    sess = _session_map(con)
+    agg: dict = {}
+    try:
+        cur = con.execute("select session_id, data, time_created from session_part where type='tool' and time_created >= ?", (since_ms,))
+    except sqlite3.Error as exc:
+        raise SystemExit(f"REFUSE: cannot read {db} as a session DB ({exc}) \u2013 other harnesses are "
+                         "not wired yet; pass --db with one that has session_part(type,data)")
+    for sid, raw, _tc in cur:
+        try:
+            j = json.loads(raw)
+        except Exception:
+            continue
+        name, inp = j.get("name", ""), (j.get("state") or {}).get("input") or {}
+        path, content, kind = "", "", ""
+        if name == "write":
+            path, content, kind = str(inp.get("path", "")), inp.get("content") or "", "write"
+        elif name == "edit":
+            path, kind = str(inp.get("path", "")), "edit"
+        elif name == "shell":
+            cmd = inp.get("command") or ""
+            for rx in (WRITE_RE, TEE_RE):
+                for m in rx.finditer(cmd):
+                    p = f"{m.group(1)}.{m.group(2)}"
+                    if p:
+                        agg.setdefault(p, {"writes": 0, "edits": 0, "bytes": 0, "doc": "", "sessions": [],
+                                           "via": "shell"})
+                        agg[p]["writes"] += 1
+                        agg[p]["via"] = "shell"
+            continue
+        if not path:
+            continue
+        if not re.search(r"\.(py|sh)$", path):
+            continue
+        e = agg.setdefault(path, {"writes": 0, "edits": 0, "bytes": 0, "doc": "", "sessions": [], "via": ""})
+        if kind == "write":
+            e["writes"] += 1
+            e["bytes"] = max(e["bytes"], len(content))
+            e["doc"] = _doc_of(content) or e["doc"]
+        else:
+            e["edits"] += 1
+        e["sessions"].append(sess.get(sid, ("", ""))[0])
+    cur.close()
+    out = []
+    for path, e in agg.items():
+        if not e["writes"] and not e["edits"]:
+            continue
+        exists = os.path.exists(path)
+        size = os.path.getsize(path) if exists else e["bytes"]
+        doc = e["doc"]
+        if not doc and exists:
+            try:
+                head = Path(path).read_text(encoding="utf-8", errors="ignore")[:4000]
+                doc = _doc_of(head)
+            except OSError:
+                pass
+        titles = [t for t in e["sessions"] if t]
+        out.append({"path": path, "writes": e["writes"], "edits": e["edits"], "size": size,
+                    "exists": exists, "via": e["via"] or ("edit-only" if not e["writes"] else "write"), "doc": doc,
+                    "sessions": sorted(set(titles))[-3:],
+                    "cost": size * (e["writes"] + 0.5 * e["edits"])})
+    out.sort(key=lambda r: -r["cost"])
+    return out[:top]
+
+
+def cmd_seed(a) -> int:
+    """Initial seeding from a harness session DB: what did we already derive, and how often?
+
+    Deterministic half only. The judgement "is this general, and what is its `when`?" needs a
+    model: `--llm '<cmd>'` pipes the candidates (JSON) to any command-line model and merges its
+    answer as suggested `what`/`when`; without it, the tool prints the prompt for you to paste and
+    the draft `add` lines with `<FILL …>` holes. Nothing is ever written to the index.
+    """
+    db = Path(os.path.expanduser(a.db)) if a.db else next(
+        (Path(os.path.expanduser(p)) for p in DB_PROBES if Path(os.path.expanduser(p)).exists()), None)
+    if db is None or not db.exists():
+        print(f"REFUSE: no session DB found. Tried: {', '.join(DB_PROBES)} \u2013 other harnesses are not\n"
+              f"      wired yet; pass --db <path> for a SQLite session store with session_part(type,data).")
+        return 1
+    es = parse_index(Path(a.index))
+    bins = {os.path.realpath(os.path.expanduser(e.get("bin", ""))) for e in es}
+    rows = _db_candidates(db, a.since, a.top)
+    cands = []
+    for r in rows:
+        if r["path"] in ("", "-"):
+            continue
+        if os.path.realpath(r["path"]) in bins:
+            continue
+        c_toks = set(toks(Path(r["path"]).stem)) | set(toks(r["doc"]))
+        best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
+        r["verdict"] = f"UPDATE {best[1]['name']}" if best[0] >= 3.0 else "NEW"
+        r["tracked"] = _git_tracked(r["path"])
+        r["overlap"] = f"{best[1]['name']} {best[0]:.1f}" if best[0] >= 2.0 else ""
+        cands.append(r)
+    if a.json:
+        print(json.dumps(cands, indent=1))
+        return 0
+    if not cands:
+        print("no script-writing found in the DB \u2013 nothing to seed")
+        return 0
+    print(f"session DB: {db}\n{len(cands)} script(s) ever written by this harness, ranked by derivation "
+          f"cost (bytes x times touched); {sum(1 for c in cands if not c['exists'])} no longer on disk.\n")
+    for r in cands:
+        print(f"{r['verdict']:6s} {r['path']}")
+        print(f"       {r['writes']} write / {r['edits']} edit, {r['size']} B, via {r['via']}"
+              + ("" if r["exists"] else "  \u2013 GONE: cannot index; regenerate first"))
+        if r["tracked"]:
+            print("       git-tracked source \u2013 already versioned: indexing it is for discovery, not survival")
+        print(f"       {r['doc'] or '(no docstring/leading comment)'}")
+        if r["sessions"]:
+            print(f"       in: {'; '.join(r['sessions'])}")
+        if r["overlap"]:
+            print(f"       overlaps {r['overlap']} \u2013 extend that bin, do not fork it")
+    if a.llm:
+        payload = json.dumps([{k: r[k] for k in ("path", "doc", "writes", "edits", "size", "exists", "tracked",
+                                               "verdict")} for r in cands], indent=1)
+        try:
+            p = subprocess.run(["/bin/sh", "-c", a.llm], input=payload, capture_output=True,
+                               text=True, timeout=600)
+        except Exception as exc:
+            print(f"LLM HOOK FAILED: {type(exc).__name__} \u2013 suggestions skipped")
+        else:
+            if p.returncode != 0:
+                print(f"LLM HOOK rc={p.returncode}: {(p.stderr or p.stdout).strip()[:200]}")
+            else:
+                print("\nSUGGESTED what/when from the model (verify before adding):")
+                print("\n".join(p.stdout.strip().splitlines()[:400]))
+    else:
+        print("\nTRIAGE prompt for your model:\n")
+        print("  For each candidate: is it a GENERAL procedure (reusable, inputs and units defined) or a\n"
+              "  one-off for one task? For the general ones give: name, one `what` line, one `when` line\n"
+              "  naming the TASK FAMILY, and whether it extends an existing llamp. Answer as JSONL.\n")
+        print("  draft adds (fill the <FILL> fields, then run them; seed never writes the index):")
+        for r in cands:
+            if not r["exists"]:
+                continue
+            name = re.sub(r"[^a-z0-9-]", "-", Path(r["path"]).stem.lower())
+            print(f"    llamp-index add --name {name} --bin {r['path']} "
+                  f"--what '<FILL: what it computes>' --when '<FILL: task family>' "
+                  f"--tier self-only")
+    return 0
+
+
 # --------------------------------------------------------------------------- main
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="llamp-index", description=__doc__.split("\n\n")[0])
@@ -418,6 +700,25 @@ def main() -> int:
     p = sub.add_parser("selftest"); p.add_argument("name", nargs="?", default="")
     p.set_defaults(func=cmd_selftest)
     p = sub.add_parser("envs"); p.set_defaults(func=cmd_envs)
+
+    p = sub.add_parser("install")
+    p.add_argument("--lane", default=os.path.expanduser("~/.agents/llamp"))
+    p.add_argument("--skills", default=os.path.expanduser("~/.agents/skills"))
+    p.add_argument("--agents-md", default=os.path.expanduser("~/.config/opencode/AGENTS.md"))
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="replace a target that exists and is not already this link (never silent)")
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("seed")
+    p.add_argument("--db", default="", help="session DB; default probes ~/.local/share/opencode/opencode.db")
+    p.add_argument("--since", type=int, default=0, help="epoch ms: ignore parts older than this")
+    p.add_argument("--top", type=int, default=25)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--llm", default="",
+                   help="command-line model: candidates arrive as JSON on stdin; its what/when lines"
+                        " are shown as suggestions, never applied")
+    p.set_defaults(func=cmd_seed)
 
     a = ap.parse_args()
     if not Path(a.index).exists():
