@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""
+gguf-sections — GGUF byte accountant and metadata reader. Canonical copy lives in the llamp
+lane: apps/llamp/bin/gguf-sections, versioned in the public repo (github.com/shikaku2/Llamp-Skill),
+so its bug fixes have history. ~/.local/bin/gguf-sections is a symlink into it, which is why
+the command is still on PATH; one copy of the file, edited in the lane.
+
+  gguf-sections FILE [FILE …]              per-file section account, every byte accounted
+  gguf-sections --compare A B              same weights? same metadata? where the byte
+                                           difference actually is
+  gguf-sections --keys FILE [SUBSTR …]     KV metadata values, filtered by substring
+  gguf-sections --tensors FILE [SUBSTR …]  per-tensor table: dims, dtype, offset, size
+  gguf-sections --sha FILE [FILE …]        sha256 over exactly the tensor payload region
+  gguf-sections --json FILE                machine-readable dump (for scripts)
+
+No dependencies: GGUF v2/v3 is a flat binary format and hand-parsing it is ~150 lines.
+
+Why this exists
+---------------
+Export checks used to be a *size* check (an r=32 bf16 LoRA is 74,371,424 B unscrubbed /
+74,371,168 B scrubbed; the r=16 one was 37,199,520 B — size tracks rank). When two exports
+of the *same* weights differed by 512 B, the only way to tell "wrong adapter" from
+"different metadata strings" was to account the file byte for byte. It was the latter:
+identical tensors, identical payload, different KV strings. So the anchor is the tensor
+pair (n_tensors, payload region), never the total size.
+Measured on one r=32 bf16 adapter: 410 tensors / 74,342,400 B of payload stayed identical across
+four exports whose file sizes differed by 256 B — 252 B of KV strings + 4 B of alignment padding.
+`--compare A B` prints exactly that split, which is what turns a size difference from a question
+into an answer.
+
+The GGUF layout, as read here
+-----------------------------
+  magic "GGUF" | version u32 | n_tensors u64 | n_kv u64
+  n_kv entries:   key(str) vtype u32 value
+                  str   = u64 len + bytes
+                  array = elem u32 + count u64 + count items   (string arrays nest)
+  tensor-info:    n_tensors records of
+                  name(str) n_dims u32 dims u64*n dtype u32 offset u64
+                  offsets are relative to the tensor-data region, which begins at the next
+                  multiple of general.alignment after the tensor-info section
+  tensor-data:    each tensor starts at an aligned offset, so there is padding *between*
+                  tensors as well as before the first one — measured 2026-11-29 on a
+                  13.4 GB IQ4_XS model, where every 4-byte layer_output_scale sits 32
+                  bytes apart
+
+KV value types: 0 u8 1 i8 2 u16 3 i16 4 u32 5 i32 6 f32 7 bool 8 str 9 array 10 u64 11 i64 12 f64
+
+Tensor dtype integers are **enum ggml_type** values (GGUF stores them directly): F32 0,
+F16 1, Q4_0 2, Q8_0 8, IQ4_NL 20, IQ4_XS 23, IQ1_M 29, **BF16 30**, … They are NOT
+gguf-py's GGUFType numbering, which is where a hand-copied table goes wrong. Names are
+read from llama.cpp's ggml.h at run time (override with GGUF_SECTIONS_GGML_H=…), so they
+cannot go stale; a snapshot of that enum is the fallback on a box without llama.cpp.
+
+Payload sizes, honestly
+-----------------------
+Flat types have exact per-element sizes (F32 4, F16 2, BF16 2, F64 8, I8 1, I16 2, I32 4,
+I64 8) — for those the account is fully closed: payload region = sum of tensor sizes +
+alignment padding, and `size - accounted = 0` proves it. Quantized types store blocks
+(Q4_0 = 32 elements in 18 bytes, IQ4_XS has its own geometry, …) and those struct sizes
+live in llama.cpp's ggml-common.h, not in the GGUF, so they are deliberately NOT
+hardcoded here where they would silently rot. For a file with quantized tensors this tool
+reports the payload region and each tensor's aligned span, labels the quantized sizes
+`unknown`, and closes the account at region level instead. A warning fires when a flat
+tensor's implied size is *bigger* than the room the file gives it — that is a real layout
+breakage, not padding.
+"""
+
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+
+# Fallback snapshot of enum ggml_type (llama.cpp ggml/include/ggml.h, read 2026-11-29,
+# GGML_TYPE_COUNT = 44). Used only when ggml.h cannot be found.
+GGML_TYPE_SNAPSHOT = {
+    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
+    10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
+    16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S",
+    22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
+    29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 40: "NVFP4",
+    41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3",
+}
+
+GGML_H_CANDIDATES = [
+    "/home/aaron/llamacpp/llama.cpp/ggml/include/ggml.h",
+    "/home/aaron/llamacpp/llama.cpp/build-rocm/ggml/include/ggml.h",
+]
+
+
+def load_ggml_types():
+    """enum ggml_type -> {int: name}, read from llama.cpp's ggml.h when it is present."""
+    for path in [os.environ.get("GGUF_SECTIONS_GGML_H")] + GGML_H_CANDIDATES:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            text = open(path, "r", errors="replace").read()
+        except OSError:
+            continue
+        m = re.search(r"enum\s+ggml_type\s*\{(.*?)\n\s*\};", text, re.S)
+        if not m:
+            continue
+        table = {}
+        for line in m.group(1).splitlines():
+            line = line.strip()
+            if not line or line.startswith("//"):
+                continue                    # retired types stay in the file as comments
+            km = re.match(r"GGML_TYPE_(\w+)\s*=\s*(\d+)", line)
+            if km and km.group(1) != "COUNT":
+                table[int(km.group(2))] = km.group(1)
+        if table:
+            return table, path
+    return GGML_TYPE_SNAPSHOT, None
+
+
+DTYPE_NAME, DTYPE_SOURCE = load_ggml_types()
+
+# Exact per-element bytes for the flat types, keyed by NAME so they follow whatever
+# numbering the enum actually uses.
+FLAT_BYTES = {"F32": 4, "F16": 2, "BF16": 2, "F64": 8,
+              "I8": 1, "I16": 2, "I32": 4, "I64": 8}
+
+# KV value type -> struct code for the fixed-size scalars
+CODE = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
+        10: "Q", 11: "q", 12: "d"}
+FIXED = {k: struct.calcsize(v) for k, v in CODE.items()}
+
+
+def _read_string(f):
+    n = struct.unpack("<Q", f.read(8))[0]
+    return f.read(n), n
+
+
+def _read_value(f, vtype):
+    """Return (bytes_consumed, python_value) for one KV value or array item."""
+    if vtype == 8:                                     # STRING
+        raw, n = _read_string(f)
+        return 8 + n, raw.decode("utf-8", "replace")
+    if vtype == 9:                                     # ARRAY
+        et = struct.unpack("<I", f.read(4))[0]
+        count = struct.unpack("<Q", f.read(8))[0]
+        cost, items = 12, []
+        for _ in range(count):
+            c, v = _read_value(f, et)
+            cost += c
+            items.append(v)
+        return cost, items
+    if vtype not in FIXED:
+        raise SystemExit(f"unsupported KV value type {vtype}")
+    n = FIXED[vtype]
+    return n, struct.unpack(CODE[vtype], f.read(n))[0]
+
+
+def prod(xs):
+    r = 1
+    for x in xs:
+        r *= x
+    return r
+
+
+def parse(path):
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            raise SystemExit(f"{path}: not a GGUF (no magic)")
+        version = struct.unpack("<I", f.read(4))[0]
+        n_tensors = struct.unpack("<Q", f.read(8))[0]
+        n_kv = struct.unpack("<Q", f.read(8))[0]
+        pos = 24
+
+        kv_cost, kv_keys, kv_values = 0, {}, {}
+        alignment = None
+        for _ in range(n_kv):
+            raw, klen = _read_string(f)
+            key = raw.decode("utf-8", "replace")
+            vtype = struct.unpack("<I", f.read(4))[0]
+            cost, value = _read_value(f, vtype)
+            cost = 8 + klen + 4 + cost
+            pos += cost
+            kv_cost += cost
+            kv_keys[key] = cost
+            kv_values[key] = value
+            if key == "general.alignment" and isinstance(value, int):
+                alignment = value             # read from the KV walk, not by scanning bytes
+
+        ti_start = pos
+        tensors = {}
+        order = []
+        ti_bytes = 0
+        for _ in range(n_tensors):
+            raw, klen = _read_string(f)
+            name = raw.decode("utf-8", "replace")
+            nd = struct.unpack("<I", f.read(4))[0]
+            dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+            dtype = struct.unpack("<I", f.read(4))[0]
+            off = struct.unpack("<Q", f.read(8))[0]
+            rec = 8 + klen + 4 + 8 * nd + 4 + 8
+            ti_bytes += rec
+            pos += rec
+            tensors[name] = (dims, dtype, off)
+            order.append((off, name))
+        ti_end = pos
+
+    size = os.path.getsize(path)
+    align = alignment or 32                   # GGUF default when the key is absent
+    pad_before = (-ti_end) % align
+    data_start = ti_end + pad_before
+    data_region = size - data_start           # exactly the bytes the file gives to tensors
+
+    # Per tensor: implied size when the dtype is flat, else unknown; span = the room the
+    # file gives it, i.e. the gap to the next aligned start (last tensor: to EOF).
+    order.sort()
+    info = {}
+    warns = []
+    n_quantized = 0
+    flat_sum = 0
+    for i, (off, name) in enumerate(order):
+        dims, dtype, _ = tensors[name]
+        ne = prod(dims)
+        span = (order[i + 1][0] - off) if i + 1 < len(order) else (data_region - off)
+        dname = DTYPE_NAME.get(dtype, f"type{dtype}")
+        flat = FLAT_BYTES.get(dname)
+        if flat is None:
+            n_quantized += 1
+            implied = None
+        else:
+            implied = ne * flat
+            flat_sum += implied
+            if implied > span:
+                warns.append(f"{name}: file gives {span} B but {dname} x {ne} needs {implied} B")
+        info[name] = dict(dims=dims, dtype=dtype, dtype_name=dname, n_elems=ne,
+                          offset=off, span=span, size=implied)
+
+    known = n_quantized == 0
+    return dict(path=path, size=size, version=version, n_tensors=n_tensors, n_kv=n_kv,
+                kv_cost=kv_cost, kv_keys=kv_keys, kv_values=kv_values,
+                ti_start=ti_start, ti_end=ti_end, ti_bytes=ti_bytes,
+                align=align, align_declared=alignment is not None, pad_before=pad_before,
+                data_start=data_start, data_region=data_region,
+                tensors=tensors, tensor_info=info, tensor_order=[n for _, n in order],
+                n_quantized=n_quantized, known_sizes=known, flat_sum=flat_sum,
+                warnings=warns,
+                n_lora=sum(1 for n in tensors if ".lora_" in n),
+                dtypes=sorted({i["dtype_name"] for i in info.values()}))
+
+
+def accounted(d):
+    """Everything before the tensor region + padding + the region itself."""
+    return d["ti_end"] + d["pad_before"] + d["data_region"]
+
+
+def payload_sha(path, d):
+    """sha256 over exactly the tensor-data region."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        f.seek(d["data_start"])
+        left = d["data_region"]
+        while left > 0:
+            b = f.read(min(1 << 20, left))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+    return h.hexdigest()
+
+
+def report(d):
+    print(d["path"])
+    for k in ("size", "version", "n_tensors", "n_kv", "kv_cost", "ti_start", "ti_end",
+              "ti_bytes", "align", "pad_before", "data_start", "data_region", "n_lora"):
+        print(f"   {k:13} {d[k]}")
+    acct = accounted(d)
+    print(f"   {'accounted':13} {acct}  (size - accounted = {d['size'] - acct})")
+    if d["known_sizes"]:
+        padding = d["data_region"] - d["flat_sum"]
+        print(f"   {'tensor bytes':13} {d['flat_sum']}  (every dtype flat, "
+              f"alignment padding inside the region = {padding})")
+    else:
+        print(f"   {'tensor bytes':13} {d['flat_sum']} known + {d['n_quantized']} quantized "
+              f"tensor(s) whose block sizes this reader does not assume")
+    print(f"   {'payload':13} {d['data_region']} B  (gguf-sections --sha {d['path']} to hash)")
+    print(f"   {'dtypes':13} {', '.join(d['dtypes'])}")
+    if not d["align_declared"]:
+        print(f"   {'note':13} general.alignment absent, assumed 32")
+    if DTYPE_SOURCE is None:
+        print(f"   {'note':13} ggml.h not found, using the built-in ggml_type snapshot")
+    for w in d["warnings"][:8]:
+        print(f"   {'WARN':13} {w}")
+    if len(d["warnings"]) > 8:
+        print(f"   {'WARN':13} … and {len(d['warnings']) - 8} more")
+
+
+def compare(pa, pb):
+    a, b = parse(pa), parse(pb)
+    print(f"comparing\n  A {pa}\n  B {pb}")
+    same_tensors = a["tensors"] == b["tensors"]
+    print(f"  tensor-info identical (names+dims+dtype+offsets): {same_tensors}"
+          f"   A {a['n_tensors']} / {a['ti_bytes']} B"
+          f"   B {b['n_tensors']} / {b['ti_bytes']} B")
+    ha, hb = payload_sha(pa, a), payload_sha(pb, b)
+    print(f"  tensor payload identical: {ha == hb}"
+          f"   A {a['data_region']} B sha256 {ha[:16]}…"
+          f"   B {b['data_region']} B sha256 {hb[:16]}…")
+    print(f"  size difference: {b['size'] - a['size']:+d} B")
+    for label, key in (("KV metadata", "kv_cost"), ("tensor-info", "ti_bytes"),
+                       ("payload region", "data_region"), ("pad before data", "pad_before")):
+        print(f"    {label:14} {a[key]:>13} -> {b[key]:>13}   ({b[key] - a[key]:+d})")
+    print(f"    {'alignment':14} {a['align']:>13} -> {b['align']:>13}")
+    only_a = sorted(set(a["kv_keys"]) - set(b["kv_keys"]))
+    only_b = sorted(set(b["kv_keys"]) - set(a["kv_keys"]))
+    if only_a:
+        print(f"  keys only in A: {', '.join(only_a)}")
+    if only_b:
+        print(f"  keys only in B: {', '.join(only_b)}")
+    for k in sorted(set(a["kv_keys"]) & set(b["kv_keys"])):
+        if a["kv_keys"][k] != b["kv_keys"][k]:
+            print(f"  key grew/shrank: {k}  {a['kv_keys'][k]} -> {b['kv_keys'][k]}")
+    diff_vals = [k for k in sorted(set(a["kv_values"]) & set(b["kv_values"]))
+                 if a["kv_values"][k] != b["kv_values"][k]]
+    for k in diff_vals[:12]:
+        print(f"  value differs: {k}\n      A {a['kv_values'][k]}\n      B {b['kv_values'][k]}")
+    if len(diff_vals) > 12:
+        print(f"  … and {len(diff_vals) - 12} more keys with different values")
+    if not same_tensors:
+        missing = sorted(set(a["tensors"]) - set(b["tensors"]))[:8]
+        extra = sorted(set(b["tensors"]) - set(a["tensors"]))[:8]
+        print(f"  tensor names only in A: {missing}")
+        print(f"  tensor names only in B: {extra}")
+
+
+def keys(d, subs):
+    for k in sorted(d["kv_values"]):
+        if subs and not any(s.lower() in k.lower() for s in subs):
+            continue
+        v = d["kv_values"][k]
+        if isinstance(v, list):
+            v = "[" + ", ".join(str(x) for x in v) + "]"
+        print(f"  {k} = {v}")
+
+
+def tensors(d, subs):
+    print(f"  {'tensor':50} {'dims':20} {'dtype':8} {'elems':>10} {'offset':>12} "
+          f"{'size':>12} {'span':>12}")
+    for name in d["tensor_order"]:
+        if subs and not any(s.lower() in name.lower() for s in subs):
+            continue
+        i = d["tensor_info"][name]
+        dims = "x".join(str(x) for x in i["dims"])
+        size = "unknown" if i["size"] is None else i["size"]
+        print(f"  {name:50} {dims:20} {i['dtype_name']:8} {i['n_elems']:>10} "
+              f"{i['offset']:>12} {size:>12} {i['span']:>12}")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        raise SystemExit("usage: gguf-sections FILE… | --compare A B | --keys FILE [SUBSTR…] | "
+                         "--tensors FILE [SUBSTR…] | --sha FILE… | --json FILE")
+    mode, args = args[0], args[1:]
+    if mode in ("-h", "--help"):
+        print(__doc__)
+    elif mode == "--compare":
+        if len(args) != 2:
+            raise SystemExit("usage: gguf-sections --compare FILE_A FILE_B")
+        compare(args[0], args[1])
+    elif mode in ("--keys", "--tensors"):
+        if not args:
+            raise SystemExit(f"usage: gguf-sections {mode} FILE [SUBSTR …]")
+        d = parse(args[0])
+        if mode == "--keys":
+            print(f"{d['path']}  ({d['n_kv']} KV entries)")
+            keys(d, args[1:])
+        else:
+            print(f"{d['path']}  ({d['n_tensors']} tensors, payload region {d['data_region']} B)")
+            tensors(d, args[1:])
+    elif mode == "--json":
+        if len(args) != 1:
+            raise SystemExit("usage: gguf-sections --json FILE")
+        d = parse(args[0])
+        out = {k: v for k, v in d.items() if k != "tensors"}
+        out["accounted"] = accounted(d)
+        out["dtype_source"] = DTYPE_SOURCE
+        print(json.dumps(out, indent=2, default=str))
+    elif mode == "--sha":
+        for p in args:
+            d = parse(p)
+            print(f"{payload_sha(p, d)}  {d['data_region']} B payload  {p}")
+    else:
+        for p in [mode] + args:
+            report(parse(p))
+
+
+if __name__ == "__main__":
+    main()

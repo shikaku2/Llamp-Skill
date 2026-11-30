@@ -30,7 +30,7 @@ One `### name` section, one field per line. Keep the field names exactly:
 ### gguf-sections
 - what: GGUF byte accountant — section account, KV metadata, tensor dims+dtype+offsets, payload sha256
 - when: any GGUF correctness or size question; before hand-writing ANY GGUF byte scanner
-- bin: /home/aaron/.local/bin/gguf-sections
+- bin: bin/gguf-sections
 - env: none (stdlib only)
 - selftest: selftests/gguf-sections.py
 - tier: measured
@@ -43,8 +43,14 @@ One `### name` section, one field per line. Keep the field names exactly:
 1. **Prefer editing an entry to adding one.** A new capability is usually a new *feature of an
    existing program* — the GGUF byte accountant gained `--keys`/`--tensors`/`--sha`; it never forked
    into four.
-2. **Never copy a program that has a canonical home.** Index the path where it lives (`bin-external`
-   in the CLI's terms); the original owns the bug fixes. Copying forks it.
+2. **Never copy a program that has a canonical home.** If that home is outside the lane, index the
+   path where it lives (`bin: /abs/path`, `bin-external: true`) — the original owns the bug fixes, and
+   a copy forks them. If you want the program versioned instead, MOVE its home INTO the lane: keep it
+   at `bin/<name>`, index it RELATIVE (`bin: bin/<name>`), and leave a symlink at the old path so the
+   command keeps working and there is still one copy of the file. Both forms are live: `gguf-sections`
+   and `ksmprofit.py` are tracked in the lane (`~/.local/bin/gguf-sections` and `~/ksmprofit.py` are
+   symlinks into it), while the five `cpt-lora-dpo-trainer/scripts/*` entries point at that repo, which
+   owns their fixes.
 3. **Probe before trusting.** A `selftest` is a script that runs the bin on a real sample and fails
    loudly. A failing probe means *do not use that llamp* until the bin or its probe is fixed — drift
    (a moved path, a renumbered enum, a broken build) is normal, and the probe is what makes it visible.

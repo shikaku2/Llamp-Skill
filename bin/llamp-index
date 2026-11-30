@@ -171,27 +171,45 @@ def cmd_check(a) -> int:
     return 0
 
 
-def _probe(path: str) -> tuple:
+def abs_path(value: str, index_file: str = "") -> Path:
+    """An entry may record a path RELATIVE to the INDEX, which is what makes the public
+    checkout self-contained: `bin: bin/gguf-sections` resolves inside whoever cloned the lane,
+    so the repo carries the source and a clone has a working entry. Absolute (and `~`) paths
+    keep their original meaning - registered IN PLACE at a canonical home the lane does not own.
+    """
+    v = os.path.expanduser(value)
+    p = Path(v)
+    if p.is_absolute():
+        return p
+    base = Path(index_file).resolve().parent if index_file else HERE.parent
+    return base / p
+
+
+def _probe(path: str, index_file: str = "") -> tuple:
     """Is the program actually there, and actually runnable? Three states.
 
     `ok-interp` exists because most bins are interpreter-run source files (`python3 x.py`,
     `bash x.sh`) rather than chmod +x executables; refusing them would refuse the honest
     majority of the index. It is a warning state, not a failure: the note tells you how to
     launch it, because a name that is not executable is not a command.
+
+    A relative path is resolved against the index and echoed back RELATIVE, so the index
+    records the clone-portable form instead of baking in this machine's checkout path.
     """
-    p = Path(os.path.expanduser(path))
+    p = abs_path(path, index_file)
+    display = path if not os.path.isabs(os.path.expanduser(path)) else str(p)
     if not p.exists():
         return ("MISSING", str(p))
     if os.access(p, os.X_OK):
-        return ("ok", str(p))
+        return ("ok", display)
     head = ""
     try:
         head = p.read_text(encoding="utf-8", errors="ignore")[:2]
     except OSError:
         pass
     if head == "#!" or p.suffix in (".py", ".sh"):
-        return ("ok-interp", str(p))
-    return ("NOT-EXECUTABLE", str(p))
+        return ("ok-interp", display)
+    return ("NOT-EXECUTABLE", display)
 
 
 def good(st: str) -> bool:
@@ -240,7 +258,7 @@ def cmd_add(a) -> int:
     if not a.what or not a.when or not a.bin:
         print("REFUSE: --what, --when and --bin are all required")
         return 1
-    st, resolved = _probe(a.bin)
+    st, resolved = _probe(a.bin, str(path))
     if not good(st):
         print(f"REFUSE: bin is {st} ({resolved}) \u2013 the index must not name a program that is not there")
         return 1
@@ -250,13 +268,13 @@ def cmd_add(a) -> int:
     entry = {"name": a.name, "what": a.what, "when": a.when, "bin": str(resolved),
              "tier": a.tier or "self-only",
              "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    inside = Path(os.path.realpath(resolved)).is_relative_to(BIN_DIR.resolve())
+    inside = abs_path(resolved, str(path)).resolve().is_relative_to(BIN_DIR.resolve())
     if not inside:
         entry["bin-external"] = "true"
         print(f"note: registered IN PLACE, not copied: {resolved}\n"
               f"      (copying an installed tool forks it; its canonical home owns the bug fixes)")
     if a.selftest:
-        sst, sres = _probe(a.selftest)
+        sst, sres = _probe(a.selftest, str(path))
         if not good(sst):
             print(f"REFUSE: selftest is {sst} ({sres})")
             return 1
@@ -284,18 +302,18 @@ def cmd_update(a) -> int:
             target[f] = v
             changed.append(f)
     if a.bin:
-        st, resolved = _probe(a.bin)
+        st, resolved = _probe(a.bin, str(path))
         if not good(st):
             print(f"REFUSE: bin is {st} ({resolved})")
             return 1
         target["bin"] = str(resolved)
-        target["bin-external"] = "true" if not Path(os.path.realpath(resolved)).is_relative_to(
+        target["bin-external"] = "true" if not abs_path(resolved, str(path)).resolve().is_relative_to(
             BIN_DIR.resolve()) else "false"
         changed.append("bin")
         if st == "ok-interp":
             print(f"note: bin is not executable \\u2013 launch it with its interpreter, not as a command")
     if a.selftest:
-        st, resolved = _probe(a.selftest)
+        st, resolved = _probe(a.selftest, str(path))
         if not good(st):
             print(f"REFUSE: selftest is {st} ({resolved})")
             return 1
@@ -342,7 +360,7 @@ def cmd_selftest(a) -> int:
                      "bin": e.get("bin", ""), "state": state, "detail": detail})
 
     for e in es:
-        st, resolved = _probe(e.get("bin", ""))
+        st, resolved = _probe(e.get("bin", ""), a.index)
         if not good(st):
             found("BROKEN", e, f"bin {st} ({resolved}) \u2013 unregister or fix the path")
             bad += 1
@@ -351,7 +369,7 @@ def cmd_selftest(a) -> int:
         if not probe or probe == "-":
             found("NO PROBE", e, "no selftest declared \u2013 its tier is a claim, not a measurement")
             continue
-        pst, pres = _probe(probe)
+        pst, pres = _probe(probe, a.index)
         if not good(pst):
             found("BROKEN", e, f"selftest {pst} ({pres})")
             bad += 1
@@ -953,7 +971,7 @@ def cmd_pending(a) -> int:
             print(f"REFUSE: {name} is already an llamp \u2013 update that entry instead: "
                   f"llamp-index update --name {name} --bin {row['path']}")
             return 1
-        st, resolved = _probe(row["path"])
+        st, resolved = _probe(row["path"], a.index)
         if not good(st):
             print(f"REFUSE: bin is {st} ({resolved})")
             return 1
@@ -961,7 +979,7 @@ def cmd_pending(a) -> int:
                  "when": f"seen in scratch ({row['path']}) \u2013 refine: which task family needs it",
                  "bin": str(resolved), "tier": "unreviewed",
                  "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        if not Path(os.path.realpath(resolved)).is_relative_to(BIN_DIR.resolve()):
+        if not abs_path(resolved, a.index).resolve().is_relative_to(BIN_DIR.resolve()):
             entry["bin-external"] = "true"
         _append_entry(Path(a.index), entry)
         store["candidates"] = [c for c in cands if c.get("i") != int(n)]

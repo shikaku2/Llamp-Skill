@@ -78,8 +78,10 @@ See [`llamp.md`](llamp.md) — the fields are `what`, `when`, `bin`, `env`, `sel
 1. **Prefer editing an entry to adding one.** A new capability is usually a new feature of an
    existing program. The GGUF byte accountant below gained `--keys`, `--tensors`, `--sha` and
    `--compare`; it never forked into four llamps.
-2. **Never copy a program that has a canonical home** — index the path where it lives. Copying forks
-   it, and then two files own the same bug fix.
+2. **Never copy a program that has a canonical home** — index the path where it lives, unless the
+   lane IS going to be its home: then keep the source at `bin/<name>` and index it RELATIVE
+   (`bin: bin/gguf-sections`), which is versioned and clone-portable. Copying is the only wrong move,
+   and then two files own the same bug fix.
 3. **Every entry should have a `selftest`:** a script that runs the bin on a real sample and fails
    loudly. Path drift, a renumbered dtype enum, a broken build — the probe is what turns "this llamp
    is stale" from a guess into a fact. An entry without a probe has a tier that is a claim.
@@ -102,7 +104,17 @@ line of the index:
 Four throwaway scanners were hand-written before it existed. Its `selftest` re-checks the accounting
 identities (`24 + kv + tensor-info + padding == data_start`, `data_start + payload == size`) and the
 dtype-enum lookup, so a drift in the tool shows up here instead of in someone's wrong conclusion.
-Its path in `llamp.md` is that box's install path — index yours.
+
+### Two `bin:` forms, both live here
+
+| form | meaning | examples |
+|---|---|---|
+| `bin: bin/ksmprofit.py` — RELATIVE to the index | the lane owns the source: versioned in this repo, and a clone resolves it inside its own checkout. The command on the box is a **symlink** into the lane, so there is still exactly one copy of the file | `gguf-sections` (`~/.local/bin/gguf-sections` → `bin/gguf-sections`), `ksm-profit` (`~/ksmprofit.py` → `bin/ksmprofit.py`) |
+| `bin: /home/aaron/…` with `bin-external: true` | the program has a home the lane does not own; the index records that path, and the original owns its bug fixes | the five `cpt-lora-dpo-trainer/scripts/*` entries |
+
+`llamp-index selftest` proves the first form survives a clone: copy this repo to a fresh directory
+and run `--index <clone>/llamp.md selftest` — both in-lane bins resolve against the index, not against
+this machine, and both probes pass there.
 
 ## Optional: `bin/llamp-index`
 

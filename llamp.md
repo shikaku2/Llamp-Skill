@@ -36,13 +36,14 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ### gguf-sections
 - what: GGUF byte accountant — section account (header/KV/tensor-info/padding/payload), KV metadata keys, tensor dims+dtype+offsets, payload sha256, two-file comparison
 - when: any GGUF correctness or size question; before hand-writing ANY GGUF byte scanner (four throwaway scanners preceded it)
-- bin: /home/aaron/.local/bin/gguf-sections
+- bin: bin/gguf-sections
 - env: none (stdlib only; it reads the live ggml enum header at `GGUF_SECTIONS_GGML_H` if present)
-- selftest: /home/aaron/.agents/llamp/selftests/gguf-sections.py
+- selftest: selftests/gguf-sections.py
 - tier: measured
 - notes: total file size is NOT a correctness signal (it moves with model-card strings); the anchor is the pair (n_tensors, payload region). Bug fixes are edited in place in that file, not copied.
-- updated: 2026-11-30T17:01:12
-- bin-external: true
+- updated: 2026-11-30T18:11:40
+- bin-external: false
+
 
 
 <!-- new entries go below this line; keep the field list exactly as above, one line per field -->
@@ -92,10 +93,11 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ### ksm-profit
 - what: KSM profit accountant: per-family kernel same-page-merging totals - pids deduped, merging pages, profit bytes credited away, RSS, and the light% ceiling on how much an RSS read is lying; families folded by executable directory, PATH dirs never folded
 - when: before trusting an RSS/pmap number for any memory benchmark or service-footprint read; any process with a sibling that shares its code (browsers, forked servers, one binary run many times); read together with VmRSS under MemoryKSM=no
-- bin: /home/aaron/ksmprofit.py
+- bin: bin/ksmprofit.py
 - env: none (stdlib only; ksm_stat is 0400 owner-read, so capture other users' once with --dump and replay with --from)
-- selftest: /home/aaron/.agents/llamp/selftests/ksm-profit.py
+- selftest: selftests/ksm-profit.py
 - tier: measured
 - notes: supersedes /home/aaron/ksmprofit.sh, which forced sudo (dies on a prompt) and grouped by comm, whose 15-char truncation split one browser into ~10 rows. Measured 2026-11-30 here: firefox 16 procs 386.5 MB credited, chrome 47 procs 329.9 MB, restic 1 proc 1.72 GB. light% is an UPPER bound, not the lie: opencode-pty reported 209% of its own VmRSS.
-- updated: 2026-11-30T17:51:42
-- bin-external: true
+- updated: 2026-11-30T18:11:40
+- bin-external: false
+
