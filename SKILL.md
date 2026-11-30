@@ -59,7 +59,7 @@ One `### name` section, one field per line. Keep the field names exactly:
 ## The optional CLI
 
 `bin/llamp-index` is deterministic bookkeeping only — no model calls, stdlib only:
-`list check review add update selftest envs install seed`. It exists so the index cannot accumulate
+`list check review add update selftest envs install seed recover`. It exists so the index cannot accumulate
 typos (it refuses to index a `bin` or `selftest` path that is not there, and rewrites sections rather
 than regenerating prose). Nothing here requires it: hand-editing `llamp.md` is a valid workflow, and a
 failing probe is the real safety net.
@@ -71,3 +71,6 @@ failing probe is the real safety net.
   script the model ever wrote, ranked by derivation cost, and marks each `NEW` or `UPDATE <existing>`.
   The DB knows what was *written*, not what is *general* — so seed hands the judgement over (a triage
   prompt, or `--llm '<cmd>'` with candidates on stdin) and never writes the index itself.
+- **`recover <path>`** rebuilds a script the scratch clock deleted: the DB keeps every `write` content
+  and every `edit` diff, so replaying them in time order restores the last state the model had. It
+  reports how many edits applied and how many missed — a partial reconstruction is never called exact.

@@ -58,6 +58,15 @@ Three honest limits, printed by the tool itself:
 - **`git-tracked` candidates are flagged.** They are already versioned, so indexing them is for *discovery*;
   untracked scratch is the urgent case, because the scratch clock (7 d here) is running on it.
 
+**Gone is not unrecoverable.** `session_part` stores every `write` call's full content and every `edit`
+call's `oldString`/`newString`, and nothing in that store is aged away: the storage layer has no age-based
+delete (its pragmas are WAL, `synchronous=NORMAL`, `busy_timeout` — no auto-vacuum), and tmpfiles ages
+`~/.cache` entries, not `~/.local/share/opencode`. So `llamp-index recover <path>` replays those parts in
+`time_created` order and rebuilds a file the scratch clock deleted — 1 write + 15 edits of a status-digest
+script came back **exact** (15 applied, 0 missed, compiles clean). Working-tree snapshots exist as well
+(`~/.local/share/opencode/snapshot/<project>/<worktree>`), but they cover project trees, not scratch, so
+for a script written to a temp dir the DB is the route.
+
 Then read `SKILL.md` — it carries the pre-task hook (screen the task against the index) and the
 post-task hook (sweep scratch for a script worth promoting).
 
