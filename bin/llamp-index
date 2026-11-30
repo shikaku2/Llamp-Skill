@@ -204,6 +204,11 @@ def cmd_review(a) -> int:
     roots = [Path(os.path.expanduser(d)) for d in a.dirs]
     missing = [str(r) for r in roots if not r.is_dir()]
     cands = scan_scratch(roots, es, [])
+    sup = [c for c in cands if c["verdict"] == "SUPERSEDED"]
+    cands = [c for c in cands if c["verdict"] != "SUPERSEDED"]
+    for c in sup:
+        print(f"SUPERSD {c['path']}  - already registered as {c['overlap']}, which was added after this"
+              f" draft was last touched: the index has the current version, this is the earlier one")
     for c in cands:
         print(f"{c['verdict']:6s} {c['path']}  ({c['size']} B, {c['mtime']})")
         print(f"      {c['doc'] or '(no docstring/leading comment)'}")
@@ -772,6 +777,22 @@ def cmd_recover(a) -> int:
 # --------------------------------------------------------------------------- sweep
 
 
+def norm_name(x: str) -> str:
+    """`ksmprofit.v2.sh` and `ksm-profit` name the same program once punctuation is gone."""
+    return re.sub(r"[^a-z0-9]", "", x.lower())
+
+
+def entry_epoch(e: dict) -> float:
+    """When the entry was registered, as an epoch (its `updated:` is local-time ISO)."""
+    raw = (e.get("updated") or "").strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(raw[:len(fmt) + 1], fmt))
+        except ValueError:
+            continue
+    return 0.0
+
+
 def scan_scratch(roots: list, es: list, declined: list) -> list:
     """One sweep of the scratch dirs: scripts that outlived their task.
 
@@ -800,12 +821,31 @@ def scan_scratch(roots: list, es: list, declined: list) -> list:
             # key= only: comparing (score, entry) tuples directly raises TypeError when two
             # entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
             best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
+            mtime = p.stat().st_mtime
+            # A namesake match runs on the NAME, not the doc wording: `ksmprofit_v3.sh`
+            # says nothing that token-matches `ksm-profit`, yet it is obviously the same
+            # program - and whether it is an earlier draft (drop) or a later fork (extend)
+            # is decided by which one was registered later.
+            a = norm_name(p.stem)
+            namesake = None
+            for e in es:
+                b = norm_name(e.get("name", ""))
+                if b and (b in a or a in b):
+                    namesake = e
+                    break
+            if namesake is not None:
+                verdict = "SUPERSEDED" if entry_epoch(namesake) >= mtime else "UPDATE"
+                ent, sc = namesake, max(best[0], 3.0)
+            else:
+                ent = best[1] if best[0] >= 3.0 else None
+                verdict = "UPDATE" if best[0] >= 3.0 else "NEW"
+                sc = best[0]
             out.append({"path": str(p), "stem": p.stem, "size": p.stat().st_size,
-                        "mtime": time.strftime("%Y-%m-%d", time.localtime(p.stat().st_mtime)),
-                        "doc": doc,
-                        "verdict": ("UPDATE" if best[0] >= 3.0 else "NEW"),
-                        "overlap": (best[1]["name"] if best[0] >= 2.0 else ""),
-                        "score": round(best[0], 1)})
+                        "mtime": time.strftime("%Y-%m-%d", time.localtime(mtime)),
+                        "doc": doc, "verdict": verdict,
+                        "overlap": (ent["name"] if ent else
+                                    (best[1]["name"] if best[0] >= 2.0 else "")),
+                        "score": round(sc, 1)})
     out.sort(key=lambda c: -c["size"])
     return [c for c in out if c["path"] not in dead]
 
@@ -866,12 +906,20 @@ def cmd_pending(a) -> int:
     if op == "refresh":
         roots = [Path(os.path.expanduser(d)) for d in a.dirs]
         cands = scan_scratch(roots, es, store.get("declined", []))
+        sup = [c for c in cands if c["verdict"] == "SUPERSEDED"]
+        # number AFTER filtering: rows are addressed by number in the sidebar, so a filtered-
+        # out draft must not leave a hole where the only row on screen is labelled "2".
+        cands = [c for c in cands if c["verdict"] != "SUPERSEDED"]
         for i, c in enumerate(cands, 1):
             c["i"] = i
         store["candidates"] = cands
+        store["superseded"] = [{"path": c["path"], "as": c["overlap"]} for c in sup]
         store["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         _pending_save(p, store)
-        print(f"{len(cands)} pending \u2013 {len(store.get('declined', []))} declined are skipped for good")
+        extra = (f", {len(store['superseded'])} superseded by an existing entry"
+                 if store.get("superseded") else "")
+        print(f"{len(cands)} pending \u2013 {len(store.get('declined', []))} declined are skipped "
+              f"for good{extra}")
         _pending_print(store)
         return 0
 

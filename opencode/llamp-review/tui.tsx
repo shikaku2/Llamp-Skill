@@ -155,6 +155,7 @@ export default Plugin.define({
 
     let sweeping = false
     let probing = false
+    let busyTurn = false // a turn is in flight: the sweep stays away
     let spinTimer: ReturnType<typeof setInterval> | null = null
     let lastActivity = Date.now()
     let lastSweep = 0
@@ -519,19 +520,37 @@ export default Plugin.define({
       ],
     }))
 
-    // Any turn that lands counts as activity: no sweep while you are working.
-    const stopExec = context.data.on("session.execution.succeeded", () => {
+    // Any turn in flight is activity, and it also has to be INVISIBLE to the sweep: a script
+    // written minutes earlier in the SAME turn is a draft, not a candidate (measured: the
+    // bash draft of ksmprofit.sh, which became the registered ksm-profit llamp moments
+    // later, surfaced as a promotion suggestion because the sweep ran mid-task).
+    const turnOn = context.data.on("session.execution.started", () => {
+      busyTurn = true
+      lastActivity = Date.now()
+    })
+    const turnEnd = context.data.on("session.execution.succeeded", () => {
+      busyTurn = false
+      lastActivity = Date.now()
+    })
+    const turnFail = context.data.on("session.execution.failed", () => {
+      busyTurn = false
+      lastActivity = Date.now()
+    })
+    const turnStop = context.data.on("session.execution.interrupted", () => {
+      busyTurn = false
       lastActivity = Date.now()
     })
 
     const timer = setInterval(() => {
+      if (busyTurn) return // never sweep mid-turn
       if (Date.now() - lastActivity > IDLE_MS && Date.now() - lastSweep > SWEEP_MS) void sweep()
     }, 20_000)
 
     refreshUI()
-    // find yesterday's scripts the morning you open a session; a probe pass at
-    // setup is what puts "1 measured" in the sidebar without you asking.
-    void sweep()
+    // NO sweep at launch: a session that opens finds yesterday's scripts queued by the FIRST
+    // idle tick (3 min), not by a sweep that races whatever task is running now. A probe pass
+    // at setup is safe - it runs the INDEX's own probes, never a scratch draft - and it is
+    // what puts "N measured" in the sidebar without being asked.
     void probeNow()
 
     context.ui.slot({
@@ -565,7 +584,10 @@ export default Plugin.define({
     return () => {
       clearInterval(timer)
       if (spinTimer) clearInterval(spinTimer)
-      stopExec()
+      turnOn()
+      turnEnd()
+      turnFail()
+      turnStop()
     }
   },
 })
