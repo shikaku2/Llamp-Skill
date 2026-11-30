@@ -1,27 +1,30 @@
-// llamp: sidebar counters + human approve/deny queue for scratch promotion.
+// llamp: sidebar counters + the human surface for the promotion queue and the index.
 // Local OpenCode V2 TUI plugin (tui.tsx at the dir root is the local-plugin
-// convention; registered from ~/.config/opencode/cli.json -> "plugins").
+// convention; registered from ~/.config/opencode/cli.json -> "plugins", NOT opencode.jsonc).
 //
-// This is the "never re-derive" idea of cpu-arc applied to scratch: a script you
-// wrote in session A is invisible to session B unless something swept the scratch
-// dirs in between, and the 7-day tmpfiles clock started when you wrote it, not when
-// you indexed it. So the sweep runs on its own (idle, every few minutes, ZERO
-// model calls) and this UI is the surface a human acts on. Promotion is still only
-// ever `llamp-index pending approve N` -- the UI calls the same gated CLI a human
-// would, it never edits llamp.md itself.
+// Why this exists: a script you wrote in session A is invisible to session B unless something
+// swept the scratch dirs in between, and the 7-day tmpfiles clock started when you wrote it, not
+// when you indexed it. So the sweep runs on session idle (zero model calls) and this dialog is
+// where a human decides. Nothing here edits llamp.md: every click calls the same gated CLI
+// `llamp-index pending approve|deny N` you would type yourself.
 //
-//   * Sidebar row: `LLAMP 23 skills · 6 llamps · 3 pending (1 declined)`. Click
-//     (left-button UP) opens the review. Braille swirl = the sweep running now.
-//   * Review is a CUSTOM dialog, like cpu-arc's: the built-in select resolves+closes
-//     on click, which is why approvals got stuck there. Left-click a row = approve
-//     (registers it at tier `unreviewed`); right-click the SAME row = deny (a
-//     permanent tombstone: that path is never offered again). ✕ or Esc closes.
-//   * Rows whose sweep verdict is UPDATE show the overlap and the CLI REFUSES an
-//     approve of them with the `update --name ... --bin ...` command to run instead
-//     -- extend an existing bin, do not fork it.
-//   * Commands: /llamp (review) · /llamp-refresh (sweep now) ·
+//   * Sidebar: `LLAMP 27 skills · 6 llamps (1 measured) · 3 pending (1 declined)`. Left-button
+//     UP opens the review. Braille swirl = a sweep or a probe run in flight.
+//   * Review has THREE sections, in the order the work happens:
+//       PENDING  first -- left-click approve, right-click deny (a permanent tombstone).
+//       LLAMPS   next -- one line per entry: probe state + tier + bin. Left-click re-probes that
+//       entry. Sorted attention-first: BROKEN/STALE, then NO PROBE, then OK.
+//       DECLINED last -- dimmed, not clickable, so a "no" stays a no.
+//   * Probes are run by `llamp-index selftest --json`: deterministic subprocess fixtures,
+//     ZERO model calls, measured 0.22 s for the whole index. That is what turns "6 llamps"
+//     into "6 llamps, 1 measured": the tier is a claim until its probe passes today.
+//     Cached for 20 s while llamp.md is unchanged, re-run after any approve, so the numbers
+//     you are looking at belong to the index you are looking at.
+//   * An UPDATE-verdict row REFUSES approval and prints the `update --name ... --bin ...`
+//     command to run instead: extend a bin, do not fork it.
+//   * Commands: /llamp (review) · /llamp-refresh (sweep now) · /llamp-probe (probe all now) ·
 //     /llamp-approve N · /llamp-deny N.
-//   * Everything reads $HOME, so the same file works on a peer's machine after
+//   * Everything resolves through $HOME, so one file works on a peer's machine after
 //     `llamp-index install`.
 import fs from "node:fs"
 import os from "node:os"
@@ -34,28 +37,23 @@ const LAMP = `${HOME}/.agents/llamp`
 const BIN = `${LAMP}/bin/llamp-index`
 const INDEX = `${LAMP}/llamp.md`
 const PENDING = `${LAMP}/pending.json`
-const IDLE_MS = 3 * 60_000 // sweep only while the session is idle
-const SWEEP_MS = 6 * 60_1000 // ...and at most once per 6 minutes
+const IDLE_MS = 3 * 60_000 // sweep only while the session is idle: a script you are
+// still writing is not a promotion candidate, and mid-turn work is rude even at 0.2 s.
+const SWEEP_MS = 6 * 60_000
+const PROBE_MS = 20_000 // verdicts are cheap but not free: cached while the index is unchanged
 const SPIN = ["⠉", "⠙", "⠸", "⢰", "⣀", "⣄", "⠆", "⠃"] // braille: two dots rotating, 8 stops
 
 const run = promisify(execFile)
 
-const exists = (p: string): boolean => {
+const statOf = (p: string): string => {
   try {
-    return fs.statSync(p).isFile()
+    const s = fs.statSync(p)
+    return `${s.size}:${s.mtimeMs}`
   } catch {
-    return false
+    return ""
   }
 }
-
-// llamp entries in the index: the `### name` headings, not a byte count.
-const countEntries = (): number => {
-  try {
-    return (fs.readFileSync(INDEX, "utf8").match(/^### /gm) ?? []).length
-  } catch {
-    return 0
-  }
-}
+const exists = (p: string): boolean => statOf(p) !== ""
 
 // Skills the harness can see: ~/.agents/skills plus ~/.claude/skills, deduped by name.
 const countSkills = (): number => {
@@ -67,10 +65,25 @@ const countSkills = (): number => {
   }
   return seen.size
 }
+// Fallback entry count if the CLI is missing: the `### name` headings in the index.
+const countEntries = (): number => {
+  try {
+    return (fs.readFileSync(INDEX, "utf8").match(/^### /gm) ?? []).length
+  } catch {
+    return 0
+  }
+}
 
-type Row = { i: number; path: string; verdict: string; doc: string; overlap: string; size: number; mtime: string }
-
-const readQueue = (): { rows: Row[]; decl: number; gen: string } => {
+type Row = {
+  i: number
+  path: string
+  verdict: string
+  doc: string
+  overlap: string
+  size: number
+  mtime: string
+}
+const readQueue = (): { rows: Row[]; decl: number; gen: string; declined: { path: string; when: string }[] } => {
   try {
     const q = JSON.parse(fs.readFileSync(PENDING, "utf8"))
     return {
@@ -85,30 +98,74 @@ const readQueue = (): { rows: Row[]; decl: number; gen: string } => {
       })),
       decl: (q.declined ?? []).length,
       gen: q.generated ?? "",
+      declined: (q.declined ?? []).map((d: any) => ({ path: d.path, when: d.when ?? "" })),
     }
   } catch {
-    return { rows: [], decl: 0, gen: "" }
+    return { rows: [], decl: 0, gen: "", declined: [] }
   }
 }
+
+// `llamp-index selftest --json` IS the index plus its measurement, in one call:
+// {name,tier,bin,state,detail} per entry, state = OK | NO PROBE | STALE | BROKEN.
+const EMPTY_PROBES = { stamp: "", t: 0, rows: [] as any[] }
+let probes = { ...EMPTY_PROBES }
+
+const probeAll = async (force: boolean) => {
+  const stamp = statOf(INDEX)
+  if (stamp === "" || !exists(BIN)) return probes
+  if (!force && probes.stamp === stamp && Date.now() - probes.t < PROBE_MS) return probes
+  const out = await run(BIN, ["--index", INDEX, "selftest", "--json"]).catch(() => null)
+  if (!out) return probes // keep the last verdicts rather than showing an empty index
+  try {
+    probes = { stamp, t: Date.now(), rows: JSON.parse(out.stdout) }
+  } catch {}
+  return probes
+}
+// One entry, fresh: the per-row click, and the only way a tier legitimately rises.
+const probeOne = async (name: string) => {
+  const out = await run(BIN, ["--index", INDEX, "selftest", name, "--json"]).catch(() => null)
+  if (!out) return null
+  try {
+    const r = JSON.parse(out.stdout)[0]
+    if (r) {
+      probes = { ...probes, t: Date.now(), rows: probes.rows.map((e: any) => (e.name === r.name ? r : e)) }
+    }
+    return r
+  } catch {
+    return null
+  }
+}
+
+// Section rank inside the index: an entry that needs attention is the work, so it sits
+// above the ones that merely await a probe, which sit above the settled ones -- the same
+// pending-first rule the sections themselves use.
+const rankOf = (s: string): number => (s === "OK" ? 2 : s === "NO PROBE" ? 1 : 0)
+const cmpName = (a: any, b: any): number => String(a.name).localeCompare(String(b.name))
+// The interesting half of a bin path is the end: /home/aaron/Dropbox/linuxbackup/apps/cpt-…/
+// scripts/train_cost_model.py should read `…scripts/train_cost_model.py`, not its first 34 characters.
+const clipTail = (s: string, n: number): string =>
+  (s.length > n ? `…${s.slice(-(n - 1))}` : s).replace(HOME, "~")
 
 export default Plugin.define({
   id: "llamp-review",
   setup(context) {
     const [state, updateState] = context.storage.memory("llamp", {
-      initial: { skills: 0, entries: 0, pend: 0, decl: 0, spin: "", done: [] as string[] },
+      initial: { skills: 0, entries: 0, measured: 0, pend: 0, decl: 0, spin: "" },
     })
 
     let sweeping = false
+    let probing = false
     let spinTimer: ReturnType<typeof setInterval> | null = null
-    let lastActivity = Date.now() // a sweep while you are mid-turn would steal nothing,
-    // but it would also sweep a script you are still writing; idle is both polite and correct.
+    let lastActivity = Date.now()
     let lastSweep = 0
     let reopenLeft = 0
     let explicitClose = false
     let reopening = false
     let dialogShownAt = 0
 
+    let busy = 0 // ANY llamp work in flight (sweep or probe): one timer, shared, ref-counted
     const startSpin = () => {
+      busy++
       if (!spinTimer) {
         spinTimer = setInterval(() => {
           // frames derive from the clock, so a dropped render never freezes a glyph
@@ -120,7 +177,8 @@ export default Plugin.define({
       }
     }
     const stopSpin = () => {
-      if (!spinTimer) return
+      busy = Math.max(0, busy - 1)
+      if (busy > 0 || !spinTimer) return
       clearInterval(spinTimer)
       spinTimer = null
       updateState((d) => {
@@ -128,17 +186,12 @@ export default Plugin.define({
       })
     }
 
-    const cli = (op: string, n?: number | string) => {
-      const args = ["--index", INDEX, "pending", op]
-      if (n !== undefined) args.push(String(n))
-      return run(BIN, args).catch(() => null)
-    }
-
     const refreshUI = () => {
       const q = readQueue()
       updateState((d) => {
-        d.entries = countEntries()
         d.skills = countSkills()
+        d.entries = probes.rows.length || countEntries()
+        d.measured = probes.rows.filter((e: any) => e.state === "OK").length
         d.pend = q.rows.length
         d.decl = q.decl
       })
@@ -149,29 +202,39 @@ export default Plugin.define({
       sweeping = true
       startSpin()
       lastSweep = Date.now()
-      const out = await cli("refresh")
+      const out = await run(BIN, ["--index", INDEX, "pending", "refresh"]).catch(() => null)
       sweeping = false
-      stopSpin()
       if (!out) {
-        updateState((d) => {
-          d.spin = ""
-        })
-        context.ui.toast.show({
-          title: "llamp",
-          message: "llamp-index pending refresh failed (queue left as it was)",
-          variant: "error",
-        })
+        stopSpin()
+        context.ui.toast.show({ title: "llamp", message: "pending refresh failed (queue left as it was)", variant: "error" })
         return
       }
       refreshUI()
-      const q = readQueue()
-      if (q.rows.length > 0) {
+      const n = readQueue().rows.length
+      if (n > 0) {
         context.ui.toast.show({
           title: "llamp",
-          message: `${q.rows.length} candidate(s) from scratch — /llamp to review, 7-day clock is running`,
+          message: `${n} candidate(s) out of scratch — /llamp to review; the 7-day clock is running`,
           variant: "warning",
         })
       }
+      stopSpin()
+    }
+
+    const probeNow = async () => {
+      if (probing || !exists(BIN)) return
+      probing = true
+      startSpin()
+      await probeAll(true)
+      probing = false
+      refreshUI()
+      stopSpin()
+    }
+
+    const cliPending = (op: string, n?: number | string) => {
+      const args = ["--index", INDEX, "pending", op]
+      if (n !== undefined) args.push(String(n))
+      return run(BIN, args).catch(() => null)
     }
 
     const act = async (op: "approve" | "deny", n: number) => {
@@ -181,50 +244,72 @@ export default Plugin.define({
       if (!row) {
         context.ui.toast.show({
           title: "llamp",
-          message: `no pending row ${n} (rows: ${before.rows.map((r) => r.i).join(" ") || "none"} — refresh to renumber)`,
+          message: `no pending row ${n} (rows: ${before.rows.map((r) => r.i).join(" ") || "none"} — refresh renumbers)`,
           variant: "warning",
         })
         return
       }
-      const out = await cli(op, n)
+      const out = await cliPending(op, n)
       if (!out) {
         context.ui.toast.show({ title: "llamp", message: `llamp-index pending ${op} ${n} failed`, variant: "error" })
         return
       }
-      const line = (out.stdout || "").trim().split("\n")[0] || `(no output)`
+      const line = (out.stdout || "").trim().split("\n")[0] || "(no output)"
       if (op === "deny") {
-        context.ui.toast.show({ title: "llamp", message: line.slice(0, 120), variant: "warning" })
+        context.ui.toast.show({ title: "llamp", message: line.slice(0, 130), variant: "warning" })
       } else if (line.startsWith("REFUSE")) {
-        // the extend-don't-fork rule surfacing in the UI: an UPDATE-verdict row
-        // names the bin to extend, so the human can type the real command.
-        context.ui.toast.show({ title: "llamp", message: line.slice(0, 180), variant: "warning" })
+        // the extend-don't-fork rule, at the click site: an UPDATE-verdict row names
+        // the bin to extend, so the human can type the real command.
+        context.ui.toast.show({ title: "llamp", message: line.slice(0, 190), variant: "warning" })
       } else {
-        context.ui.toast.show({ title: "llamp", message: line.slice(0, 120), variant: "success" })
-        updateState((d) => {
-          if (!d.done.includes(row.path)) d.done = [...d.done, row.path]
-        })
+        context.ui.toast.show({ title: "llamp", message: line.slice(0, 130), variant: "success" })
       }
+      // the index just moved: drop the verdict cache and re-measure, so the counts
+      // in the header belong to the index on screen.
+      probes = { ...EMPTY_PROBES }
+      startSpin()
+      await probeAll(true)
+      stopSpin()
       refreshUI()
     }
 
-    const review = () => {
-      const q = readQueue()
+    const reprobe = async (name: string) => {
+      const r = await probeOne(name)
+      if (!r) {
+        context.ui.toast.show({ title: "llamp", message: `selftest ${name} failed`, variant: "error" })
+        return
+      }
+      refreshUI()
+      context.ui.toast.show({
+        title: "llamp",
+        message: `${name}: ${r.state} — tier ${r.tier}${r.state === "OK" ? ` · ${r.detail}` : ` · ${r.detail}`.slice(0, 120)}`,
+        variant: r.state === "OK" ? "success" : "warning",
+      })
+    }
+
+    const review = async () => {
       if (!exists(BIN)) {
         context.ui.toast.show({
           title: "llamp",
-          message: `no llamp-index at ${BIN} — clone the repo and run llamp-index install`,
+          message: `no llamp-index at ${BIN} — clone the repo, then run llamp-index install`,
           variant: "error",
         })
         return
       }
-      if (q.rows.length === 0) {
-        context.ui.toast.show({ title: "llamp", message: `queue empty (${q.decl} declined forever)` })
+      const q = readQueue()
+      startSpin()
+      await probeAll(false)
+      stopSpin()
+      if (q.rows.length === 0 && probes.rows.length === 0) {
+        context.ui.toast.show({ title: "llamp", message: `nothing pending, no entries — seed a machine with llamp-index seed` })
         return
       }
       if (!reopening) reopenLeft = 1
       explicitClose = false
       reopening = false
-      const entries = countEntries()
+      const es = probes.rows.slice().sort((a: any, b: any) => rankOf(a.state) - rankOf(b.state) || cmpName(a, b))
+      const measured = es.filter((e: any) => e.state === "OK").length
+      const head = `llamp  ${es.length} entries (${measured} measured) · ${q.rows.length} pending · ${q.decl} declined`
       context.ui.dialog.show(
         () => {
           // Esc closes only while this dialog's component is alive: the layer
@@ -242,13 +327,23 @@ export default Plugin.define({
               },
             ],
           }))
-          const header = `llamp  ${entries} entries · ${q.rows.length} pending · ${q.decl} declined  left-click approve · right-click deny · ✕ close`
           return (
             <box width="100%" height="100%" paddingLeft={1} paddingRight={1} backgroundColor="#000000">
-              <text fg={context.theme.text.base}>{header}</text>
+              <text fg={context.theme.text.base}>{head}</text>
               <text fg={context.theme.text.muted}>
-                {`  queue generated ${q.gen || "never"} — approve registers tier "unreviewed", then refine --when and add a probe`}
+                {`  pending: left-click approve · right-click deny  |  entry: left-click re-probe  |  queue generated ${q.gen || "never"}`}
               </text>
+
+              {/* ---- pending first: this is the work ---- */}
+              {q.rows.length > 0 ? (
+                <text fg={context.theme.text.base} selectable={false}>
+                  {`— pending (${q.rows.length}) —`}
+                </text>
+              ) : (
+                <text fg={context.theme.text.muted} selectable={false}>
+                  {`— pending (0) — queue empty, sweep runs on idle`}
+                </text>
+              )}
               {q.rows.map((r) => (
                 <box
                   height={r.overlap ? 3 : 2}
@@ -265,8 +360,8 @@ export default Plugin.define({
                   }}
                   onMouseUp={(event: any) => {
                     // Match OpenCode's own inner dialog box (ui/dialog.tsx): without
-                    // stopping the up-event's bubble, the approve's state write reconciles
-                    // the rows between down and up, the up resolves to the full-screen
+                    // stopping the up-event's bubble, approve()'s write reconciles the
+                    // rows between down and up, the up-event resolves to the full-screen
                     // backdrop, and its handler closes the popup under the click.
                     event.stopPropagation?.()
                   }}
@@ -284,6 +379,44 @@ export default Plugin.define({
                   ) : null}
                 </box>
               ))}
+
+              {/* ---- then the index itself, attention-first ---- */}
+              <text fg={context.theme.text.base} selectable={false}>
+                {`— llamps (${es.length}, ${measured} measured) —`}
+              </text>
+              {es.map((e: any) => (
+                <box
+                  height={1}
+                  paddingLeft={1}
+                  backgroundColor="#000000"
+                  onMouseDown={(event: any) => {
+                    if (event.button === 0) {
+                      lastActivity = Date.now()
+                      void reprobe(String(e.name))
+                    }
+                  }}
+                  onMouseUp={(event: any) => {
+                    event.stopPropagation?.()
+                  }}
+                >
+                  <text fg={e.state === "OK" ? context.theme.text.base : context.theme.text.muted}>
+                    {`${e.state === "NO PROBE" ? "  " : "* "}${e.name.padEnd(20)} ${String(e.state).padEnd(9)} ${String(e.tier).padEnd(11)} ${clipTail(String(e.bin), 36)}`}
+                  </text>
+                </box>
+              ))}
+
+              {/* ---- a "no" stays a no: dimmed, not clickable ---- */}
+              {q.declined.length > 0 ? (
+                <text fg={context.theme.text.base} selectable={false}>
+                  {`— declined (${q.declined.length}) —`}
+                </text>
+              ) : null}
+              {q.declined.map((d) => (
+                <text fg={context.theme.text.faint} selectable={false}>
+                  {`   ${d.path}  ${d.when}`}
+                </text>
+              ))}
+
               <box
                 paddingLeft={1}
                 onMouseDown={(event: any) => {
@@ -310,20 +443,33 @@ export default Plugin.define({
                   {"[ sweep now ]"}
                 </text>
               </box>
+              <box
+                paddingLeft={1}
+                onMouseDown={(event: any) => {
+                  if (event.button === 0) {
+                    lastActivity = Date.now()
+                    void probeNow()
+                  }
+                }}
+              >
+                <text fg={context.theme.text.base} selectable={false}>
+                  {"[ probe all ]"}
+                </text>
+              </box>
             </box>
           )
         },
         () => {
-          // The same 1-second guard cpu-arc needed, for the same two reasons: the
-          // OPENING click's mouse-up lands on the brand-new backdrop (mitigated by
-          // opening on mouse-UP, not down), and a row click's state write makes the
-          // up-event resolve to the backdrop mid-reconcile. A close within a second
-          // that was not an explicit ✕/Esc re-opens once, free from disk.
+          // The 1-second guard cpu-arc needed, for the same two reasons: the OPENING
+          // click's mouse-up lands on the brand-new backdrop (mitigated by opening on
+          // mouse-UP, not down), and a row click's write reconciles the rows mid-click,
+          // so the up-event resolves to the backdrop. A close within a second that was
+          // not an explicit ✕/Esc re-opens once: free, the queue and index are on disk.
           const anchor = Math.max(lastActivity, dialogShownAt)
           if (!explicitClose && reopenLeft > 0 && Date.now() - anchor < 1000) {
             reopenLeft--
             reopening = true
-            review()
+            void review()
           }
         },
       )
@@ -336,11 +482,11 @@ export default Plugin.define({
       commands: [
         {
           id: "llamp.review",
-          title: "Review llamp promotion candidates from scratch",
+          title: "Review the llamp queue and index",
           group: "llamp",
           slash: { name: "llamp" },
           palette: true,
-          run: review,
+          run: () => void review(),
         },
         {
           id: "llamp.refresh",
@@ -348,6 +494,13 @@ export default Plugin.define({
           group: "llamp",
           slash: { name: "llamp-refresh" },
           run: () => void sweep(),
+        },
+        {
+          id: "llamp.probe",
+          title: "Run every llamp probe now (tier is a claim until a probe passes)",
+          group: "llamp",
+          slash: { name: "llamp-probe" },
+          run: () => void probeNow(),
         },
         {
           id: "llamp.approve",
@@ -366,8 +519,7 @@ export default Plugin.define({
       ],
     }))
 
-    // Any turn touching the scratch dirs counts as activity: don't sweep a script
-    // that is still being written, and don't sweep mid-turn.
+    // Any turn that lands counts as activity: no sweep while you are working.
     const stopExec = context.data.on("session.execution.succeeded", () => {
       lastActivity = Date.now()
     })
@@ -377,28 +529,28 @@ export default Plugin.define({
     }, 20_000)
 
     refreshUI()
-    // one sweep soon after launch, once the session has been idle 3 minutes: a
-    // session that opens in the morning finds yesterday's scripts already queued.
+    // find yesterday's scripts the morning you open a session; a probe pass at
+    // setup is what puts "1 measured" in the sidebar without you asking.
     void sweep()
+    void probeNow()
 
     context.ui.slot({
       append: "sidebar.content",
       render: () => {
         const s = typeof state === "function" ? (state as any)() : state
-        const label = `LLAMP ${s.skills} skills · ${s.entries} llamps · ${s.pend} pending${s.decl ? ` (${s.decl} declined)` : ""}`
-        const head = s.spin ? `${s.spin} sweeping  ` : ""
+        const label = `LLAMP ${s.skills} skills · ${s.entries} llamps (${s.measured} measured) · ${s.pend} pending${s.decl ? ` (${s.decl} declined)` : ""}`
+        const head = s.spin ? `${s.spin} working  ` : ""
         return (
           <box
             paddingLeft={1}
             paddingRight={1}
-            // OPEN ON MOUSE-UP, not down: the dialog's backdrop spans the whole
-            // terminal, so a down-opened popup is closed by the SAME click's up-event
-            // before the user can react. Opening on up consumes that up BEFORE the
-            // popup exists, so the race is removed rather than patched over.
+            // OPEN ON MOUSE-UP, not down: the dialog's backdrop spans the whole terminal,
+            // so a down-opened popup is closed by the SAME click's up-event before the
+            // user can react. Opening on up consumes that up BEFORE the popup exists.
             onMouseUp={(event: any) => {
               if (event.button === 0) {
                 lastActivity = Date.now()
-                review()
+                void review()
               }
             }}
           >

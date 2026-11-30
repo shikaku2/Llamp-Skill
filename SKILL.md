@@ -84,16 +84,24 @@ failing probe is the real safety net.
 
 ## The human surface (optional TUI plugin)
 
-`opencode/llamp-review/tui.tsx` puts the queue in the TUI sidebar — `LLAMP 23 skills · 6 llamps · 3
-pending` — and a click opens a row list where **left-click approves, right-click denies**. It never
-edits `llamp.md`: each click calls `llamp-index pending approve|deny N`, the same gate you would type,
-and the sweep runs on session idle (3 min) so a script you were still writing is not indexed mid-turn.
+`opencode/llamp-review/tui.tsx` puts the lane in the TUI sidebar — `LLAMP 27 skills · 6 llamps
+(1 measured) · 3 pending` — and a click opens three sections, in the order the work happens:
+**pending** first (left-click approve, right-click deny), then the **index** itself (one line per
+entry: probe state, tier, bin; left-click re-probes that entry), then **declined** (dimmed, not
+clickable, so a "no" stays a no). It never edits `llamp.md`: each click calls `llamp-index pending
+approve|deny N`, the same gate you would type. It can also run probes — `llamp-index selftest
+--json` is deterministic fixtures with zero model calls, 0.22 s for six entries — which is what lets
+the sidebar say "6 llamps, **1** measured" honestly. Verdicts cache for 20 s while `llamp.md` is
+unchanged and re-run after any approve. An entry with no probe renders `NO PROBE`: its tier is a
+claim, and the UI refuses to dress a claim up as a measurement.
+
 Wire it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `opencode.jsonc`):
 
 ```json
 "plugins": ["/path/to/apps/llamp/opencode/llamp-review"]
 ```
 
-Slash commands reach the same actions without a mouse: `/llamp`, `/llamp-refresh`,
+Slash commands reach the same actions without a mouse: `/llamp`, `/llamp-refresh`, `/llamp-probe`,
 `/llamp-approve N`, `/llamp-deny N`.
+
 

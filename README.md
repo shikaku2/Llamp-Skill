@@ -121,11 +121,25 @@ A script written in session A is invisible to session B unless something swept t
 in between — and the 7-day `tmpfiles` clock started when you wrote it, not when you indexed it. So
 `llamp-index pending refresh` walks `/tmp/opencode` and `~/.cache/opencode/tmp`, drops declines and
 already-indexed bins, and writes `~/.agents/llamp/pending.json`. `opencode/llamp-review/tui.tsx` shows
-the counts in the sidebar (`LLAMP 23 skills · 6 llamps · 3 pending`) and a click opens the rows:
-**left-click approves, right-click denies.** Approving registers the script at tier `unreviewed` — the
-`what` is its own doc line and the `when` says where it was seen, which stops the clock without
-pretending a human named the task family. Denying is permanent. The plugin calls the same gated CLI a
-human would type and never edits `llamp.md` itself.
+the counts in the sidebar (`LLAMP 27 skills · 6 llamps (1 measured) · 3 pending`) and a click opens
+three sections, in the order the work happens:
+
+| section | what a click does |
+|---|---|
+| **pending** (first) | left-click approves row N, right-click denies it — `pending approve/deny N` |
+| **llamps** (then) | one line per entry — probe state, tier, bin — and left-click re-probes that entry |
+| **declined** (last) | dimmed, not clickable, so a "no" stays a no |
+
+Approving registers the script at tier `unreviewed` — the `what` is its own doc line and the `when`
+says where it was seen, which stops the clock without pretending a human named the task family.
+Denying is permanent. Both call the same gated CLI a human would type; the plugin never edits `llamp.md`.
+
+The plugin can run probes, and does: `llamp-index selftest --json` is deterministic subprocess
+fixtures with **zero model calls**, measured 0.22 s for a 6-entry index, so the sidebar can honestly
+say "6 llamps, **1** measured" instead of "6 llamps". Verdicts are cached 20 s while `llamp.md` is
+unchanged and re-run after any approve, so the numbers on screen belong to the index on screen. An
+entry with no probe renders as `NO PROBE` — its tier is a claim, and the UI refuses to dress it up
+as a measurement. Sorted attention-first: `BROKEN`/`STALE`, then `NO PROBE`, then `OK`.
 
 Register it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `opencode.jsonc`):
 

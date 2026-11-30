@@ -321,23 +321,34 @@ def cmd_update(a) -> int:
 
 
 def cmd_selftest(a) -> int:
+    """Run every declared probe (or one entry's, with NAME).
+
+    Deterministic and zero model calls: a passing probe is a measurement, a tier without
+    one is a claim. Exit code is 1 if any entry needs attention, with or without --json.
+    """
     es = parse_index(Path(a.index))
     if a.name:
         es = [e for e in es if e["name"] == a.name]
+    rows: list = []
     bad = 0
+
+    def found(state: str, e: dict, detail: str) -> None:
+        rows.append({"name": e["name"], "tier": e.get("tier", "?"),
+                     "bin": e.get("bin", ""), "state": state, "detail": detail})
+
     for e in es:
         st, resolved = _probe(e.get("bin", ""))
         if not good(st):
-            print(f"BROKEN   {e['name']}: bin {st} ({resolved}) \u2013 unregister or fix the path")
+            found("BROKEN", e, f"bin {st} ({resolved}) \u2013 unregister or fix the path")
             bad += 1
             continue
         probe = e.get("selftest") or ""
         if not probe or probe == "-":
-            print(f"NO PROBE {e['name']}: no selftest declared \u2013 its tier is a claim, not a measurement")
+            found("NO PROBE", e, "no selftest declared \u2013 its tier is a claim, not a measurement")
             continue
         pst, pres = _probe(probe)
         if not good(pst):
-            print(f"BROKEN   {e['name']}: selftest {pst} ({pres})")
+            found("BROKEN", e, f"selftest {pst} ({pres})")
             bad += 1
             continue
         try:
@@ -345,17 +356,24 @@ def cmd_selftest(a) -> int:
                 [sys.executable, pres] if pres.endswith(".py") else ["/bin/sh", pres])
             r = subprocess.run(argv, capture_output=True, text=True, timeout=180)
         except Exception as exc:
-            print(f"STALE    {e['name']}: selftest could not run ({type(exc).__name__})")
+            found("STALE", e, f"selftest could not run ({type(exc).__name__})")
             bad += 1
             continue
         if r.returncode != 0:
             tail = " | ".join(l.strip() for l in (r.stderr + r.stdout).splitlines()[-3:])
-            print(f"STALE    {e['name']}: probe failed rc={r.returncode} \u2013 DO NOT trust this llamp "
-                  f"until the bin or its probe is fixed ({tail[:200]})")
+            found("STALE", e, f"probe failed rc={r.returncode} \u2013 DO NOT trust this llamp: {tail}")
             bad += 1
         else:
-            print(f"OK       {e['name']}  tier {e.get('tier', '?')}  probe passed"
+            found("OK", e, "probe passed"
                   + ("  (bin ok-interp: run it with its interpreter)" if st == "ok-interp" else ""))
+
+    if getattr(a, "json", False):
+        print(json.dumps(rows, indent=1))
+        return 1 if bad else 0
+    for r_ in rows:
+        head = f"{r_['state']:9s}{r_['name']}"
+        print(f"{head}  tier {r_['tier']}  {r_['detail']}" if r_["state"] == "OK"
+              else f"{head}: {r_['detail']}")
     if bad:
         print(f"\n{bad} entry(s) need attention. The index is not edited automatically \u2013 "
               "demote the tier or fix the bin, deliberately.")
@@ -942,6 +960,7 @@ def main() -> int:
         p.add_argument(f"--{f}")
     p.set_defaults(func=cmd_update)
     p = sub.add_parser("selftest"); p.add_argument("name", nargs="?", default="")
+    p.add_argument("--json", action="store_true", help="one JSON array of {name,tier,bin,state,detail}")
     p.set_defaults(func=cmd_selftest)
     p = sub.add_parser("envs"); p.set_defaults(func=cmd_envs)
 
