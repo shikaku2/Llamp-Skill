@@ -18,7 +18,10 @@ Invariants probed (the ones that break a benchmark if they drift):
      them would be a fiction, and a fake family is worse than no family.
   4. SUMS close exactly: firefox 60510912+20480000+106880 = 81097792 B; merging 15586+5000+26
      = 20612 pages; total 111581568 B. Not "roughly right" - byte-exact.
-  5. REFUSE paths return 2: bad --top, unreadable --from, --dump with --from.
+  5. FILTERS: --re is a regex, --grep is a LITERAL case-insensitive substring, and they combine
+     with AND - the dot is the discriminator, so `--grep 'fire.x'` must match nothing where
+     `--re 'fire.x'` would match firefox.
+  6. REFUSE paths return 2: bad --top, unreadable --from, --dump with --from, unbalanced --re.
 
 Exit codes: 0 ok | 1 probe FAILED (the llamp is STALE, do not trust it) | 2 SKIPPED loudly.
 Env override: KSMPROFIT=<path to the script>.
@@ -100,16 +103,31 @@ def main() -> int:
         chk("merging pages -> MiB conversion", f and abs(float(f["merging_mib"]) - 20612 * 4096 / 1048576)
             < 1e-6, f["merging_mib"] if f else "")
 
-        # --grep must keep only the matching family (plus the TOTAL row)
-        r2 = run(["--from", fx, "--csv", "--grep", "^firefox$"])
+        # --re filters by regex; --grep is a LITERAL, case-insensitive substring, and the two
+        # combine with AND. Asserted together because a dot is the difference between them:
+        # `--grep 'fire.x'` must find NOTHING, while `--re 'fire.x'` would match firefox.
+        r2 = run(["--from", fx, "--csv", "--re", "^firefox$"])
         fams = [d["family"] for d in csv_rows(r2.stdout)]
-        chk("--grep filters families", fams == ["firefox", "(TOTAL readable)"], str(fams))
+        chk("--re anchors to one family", fams == ["firefox", "(TOTAL readable)"], str(fams))
+
+        r3 = run(["--from", fx, "--csv", "--grep", "FIRE"])
+        fams = [d["family"] for d in csv_rows(r3.stdout)]
+        chk("--grep is a case-insensitive substring", fams == ["firefox", "(TOTAL readable)"], str(fams))
+
+        r4 = run(["--from", fx, "--csv", "--grep", "fire.x"])
+        fams = [d["family"] for d in csv_rows(r4.stdout)]
+        chk("--grep treats a dot literally", fams == ["(TOTAL readable)"], str(fams))
+
+        r5 = run(["--from", fx, "--csv", "--grep", "fire", "--re", "chrome"])
+        fams = [d["family"] for d in csv_rows(r5.stdout)]
+        chk("--grep and --re combine with AND", fams == ["(TOTAL readable)"], str(fams))
 
         # refusal paths
         for label, args, tool in (
             ("--top non-numeric -> rc 2", ["--from", fx, "--top", "x"], TOOL),
             ("unreadable --from -> rc 2", ["--from", os.path.join(td, "nope.tsv")], TOOL),
             ("--dump with --from -> rc 2", ["--from", fx, "--dump", os.path.join(td, "d.tsv")], TOOL),
+            ("unbalanced --re -> rc 2", ["--from", fx, "--re", "("], TOOL),
         ):
             rr = run(args, tool)
             chk(label, rr.returncode == 2, f"rc={rr.returncode}")
@@ -124,8 +142,9 @@ def main() -> int:
         for x in fails:
             print("  " + x)
         return 1
-    print("OK: dedup 9->8 pids, firefox+chrome folded by exe dir, PATH dirs un-folded, "
-          "sums exact (firefox 81097792 B / 20612 pages, total 111581568 B), 3 refusal paths rc=2")
+    print("OK: dedup 9->8 pids, firefox+chrome folded by exe dir, PATH dirs un-folded, sums exact "
+          "(firefox 81097792 B / 20612 pages, total 111581568 B), --re regex vs --grep literal "
+          "substring vs AND-combined, 4 refusal paths rc=2")
     return 0
 
 
