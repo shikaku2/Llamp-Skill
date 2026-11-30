@@ -52,14 +52,15 @@ One `### name` section, one field per line. Keep the field names exactly:
 4. **Portability first: stdlib-only, no runtime.** An llamp is markdown plus an existing program. If
    a program needs an environment, its launcher names the interpreter by absolute path
    (`venvs/<name>/bin/python`), the **lock** travels and the venv never does — see `venvs/README.md`.
-5. **Tiers:** `self-only` (used once, by me) → `measured` (its selftest passes today) →
+5. **Tiers:** `unreviewed` (swept out of scratch, a machine registered it at your click) →
+   `self-only` (used once, by me) → `measured` (its selftest passes today) →
    `closed-form` (the rule is stated, inputs and units pinned). Widening a bin's parameters is a
    version bump; so is changing its `env:`, and both need a probe run before the entry is trusted again.
 
 ## The optional CLI
 
 `bin/llamp-index` is deterministic bookkeeping only — no model calls, stdlib only:
-`list check review add update selftest envs install seed recover`. It exists so the index cannot accumulate
+`list check review add update selftest envs install seed recover pending`. It exists so the index cannot accumulate
 typos (it refuses to index a `bin` or `selftest` path that is not there, and rewrites sections rather
 than regenerating prose). Nothing here requires it: hand-editing `llamp.md` is a valid workflow, and a
 failing probe is the real safety net.
@@ -74,3 +75,25 @@ failing probe is the real safety net.
 - **`recover <path>`** rebuilds a script the scratch clock deleted: the DB keeps every `write` content
   and every `edit` diff, so replaying them in time order restores the last state the model had. It
   reports how many edits applied and how many missed — a partial reconstruction is never called exact.
+- **`pending refresh / approve N / deny N / clear`** is the queue that UI or a human acts on. `refresh`
+  is the scratch sweep written to `~/.agents/llamp/pending.json` (declines and already-indexed bins are
+  filtered inside the sweep, so a refused script is never offered again and `review` cannot drift from
+  the queue). `approve N` registers row N at tier `unreviewed` — the `what` is the script's own doc line,
+  the `when` says where it was seen, and it REFUSES an `UPDATE`-verdict row with the `update --name …
+  --bin …` command to run instead: extend a bin, do not fork it. `deny N` is a tombstone.
+
+## The human surface (optional TUI plugin)
+
+`opencode/llamp-review/tui.tsx` puts the queue in the TUI sidebar — `LLAMP 23 skills · 6 llamps · 3
+pending` — and a click opens a row list where **left-click approves, right-click denies**. It never
+edits `llamp.md`: each click calls `llamp-index pending approve|deny N`, the same gate you would type,
+and the sweep runs on session idle (3 min) so a script you were still writing is not indexed mid-turn.
+Wire it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `opencode.jsonc`):
+
+```json
+"plugins": ["/path/to/apps/llamp/opencode/llamp-review"]
+```
+
+Slash commands reach the same actions without a mouse: `/llamp`, `/llamp-refresh`,
+`/llamp-approve N`, `/llamp-deny N`.
+

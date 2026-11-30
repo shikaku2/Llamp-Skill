@@ -495,6 +495,10 @@ def cmd_install(a) -> int:
     print("\n".join(actions))
     print(f"\n{'(dry run: nothing written)' if a.dry_run else 'done'} \u2013 verify with: "
           f"{lane}/bin/llamp-index selftest")
+    if not a.dry_run and (repo / "opencode" / "llamp-review" / "tui.tsx").is_file():
+        print("  sidebar is optional: add the plugin dir to the \"plugins\" array in "
+              "~/.config/opencode/cli.json (TUI plugins live there, not in opencode.jsonc):\n"
+              f"    \"{repo / 'opencode' / 'llamp-review'}\"")
     return 0
 
 

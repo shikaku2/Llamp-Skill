@@ -109,10 +109,29 @@ Its path in `llamp.md` is that box's install path — index yours.
 Deterministic bookkeeping only — stdlib, zero model calls — so the index cannot quietly accumulate
 rumours: `add`/`update` refuse to name a `bin` or `selftest` that is not on disk, `check` screens a
 task against the index's own `what`/`when` lines, `review` sweeps scratch and says `NEW` or
-`UPDATE <existing>`, `selftest` reports `OK / NO PROBE / STALE`.
+`UPDATE <existing>`, `selftest` reports `OK / NO PROBE / STALE`, `pending refresh/approve N/deny N/clear`
+holds the queue a human or the sidebar acts on.
 
 Hand-editing `llamp.md` is a completely valid workflow; the CLI is a convenience, and a passing
 probe — not the tool — is the safety net.
+
+## Scratch is the input: the queue and the sidebar
+
+A script written in session A is invisible to session B unless something swept the scratch dirs
+in between — and the 7-day `tmpfiles` clock started when you wrote it, not when you indexed it. So
+`llamp-index pending refresh` walks `/tmp/opencode` and `~/.cache/opencode/tmp`, drops declines and
+already-indexed bins, and writes `~/.agents/llamp/pending.json`. `opencode/llamp-review/tui.tsx` shows
+the counts in the sidebar (`LLAMP 23 skills · 6 llamps · 3 pending`) and a click opens the rows:
+**left-click approves, right-click denies.** Approving registers the script at tier `unreviewed` — the
+`what` is its own doc line and the `when` says where it was seen, which stops the clock without
+pretending a human named the task family. Denying is permanent. The plugin calls the same gated CLI a
+human would type and never edits `llamp.md` itself.
+
+Register it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `opencode.jsonc`):
+
+```json
+"plugins": ["/path/to/apps/llamp/opencode/llamp-review"]
+```
 
 ## Why the checks are dumb on purpose
 
