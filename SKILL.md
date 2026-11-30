@@ -81,6 +81,10 @@ failing probe is the real safety net.
   the queue). `approve N` registers row N at tier `unreviewed` — the `what` is the script's own doc line,
   the `when` says where it was seen, and it REFUSES an `UPDATE`-verdict row with the `update --name …
   --bin …` command to run instead: extend a bin, do not fork it. `deny N` is a tombstone.
+  A scratch script that NAMES a registered entry and predates its registration is reported
+  `SUPERSEDED`, not offered: it is the earlier draft of a program the index already has (measured:
+  a bash draft of `ksmprofit.sh` surfaced after the `ksm-profit` llamp was registered minutes
+  later). A namesake NEWER than the registration is `UPDATE` — a real extend candidate.
 
 ## The human surface (optional TUI plugin)
 
@@ -93,7 +97,9 @@ approve|deny N`, the same gate you would type. It can also run probes — `llamp
 --json` is deterministic fixtures with zero model calls, 0.22 s for six entries — which is what lets
 the sidebar say "6 llamps, **1** measured" honestly. Verdicts cache for 20 s while `llamp.md` is
 unchanged and re-run after any approve. An entry with no probe renders `NO PROBE`: its tier is a
-claim, and the UI refuses to dress a claim up as a measurement.
+claim, and the UI refuses to dress a claim up as a measurement. The sweep NEVER runs while a
+turn is in flight (`session.execution.started` sets a busy flag; the idle gate needs 3 minutes
+of quiet), because a script written earlier in the same task is a draft, not a candidate.
 
 Wire it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `opencode.jsonc`):
 

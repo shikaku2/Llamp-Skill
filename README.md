@@ -141,6 +141,17 @@ unchanged and re-run after any approve, so the numbers on screen belong to the i
 entry with no probe renders as `NO PROBE` — its tier is a claim, and the UI refuses to dress it up
 as a measurement. Sorted attention-first: `BROKEN`/`STALE`, then `NO PROBE`, then `OK`.
 
+Two rules that only matter once you use this for a week, both regression-tested in
+`selftests/llamp-index.py`:
+
+- **A mid-task draft is not a candidate.** The sweep never runs while a turn is in flight, and a
+  scratch script that *names* a registered entry but predates that entry's registration is reported
+  `SUPERSEDED` instead of offered — it is the earlier version of a program the index already has.
+  (Measured: the bash draft of `ksmprofit.sh` surfaced as a suggestion minutes before `ksm-profit`
+  was registered from a Python rewrite of it.) A namesake NEWER than the registration is `UPDATE`:
+  a genuine extend candidate, and approving it still refuses with the `update --name …` command.
+- **Row numbers stay contiguous after filtering**, because the sidebar addresses rows by number.
+
 Register it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `opencode.jsonc`):
 
 ```json
