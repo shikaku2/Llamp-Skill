@@ -5,7 +5,12 @@ that already exists and works. Read this index before writing a new script that 
 The index is the shareable part (plain markdown); the programs live in `bin/`, environments in
 `venvs/` — a venv is never copied or committed, its lock file is.
 
-Maintain it with the CLI, not by hand-editing prose (it validates bins and selftests):
+This lane needs no runtime: the index is markdown and the entries point at programs that already
+exist. Repo: https://github.com/shikaku2/Llamp-Skill (this file, `SKILL.md`, and the optional CLI).
+Paths in entries are this box's install paths — on another machine, index yours.
+
+The CLI below is optional bookkeeping; hand-editing this file is a valid workflow. What makes it
+safe is not the CLI but the probes: an entry whose `selftest` fails must not be trusted.
 
 ```bash
 bin/llamp-index check "<the task you are about to start>"   # pre-task: is an llamp applicable?
