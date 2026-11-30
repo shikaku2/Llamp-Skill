@@ -1,0 +1,65 @@
+---
+name: llamp
+description: "llamp — an index of small programs that already exist and work (`llamp.md`), plus an optional maintenance CLI (`bin/llamp-index`). Check the index before writing any script that might already exist; offer a useful script as an llamp after a task. Prefer extending an existing llamp's bin over adding a new one."
+---
+
+# llamp: never re-derive a program that exists
+
+An **llamp** is one entry in `llamp.md`: a `what` line, a `when` line, and the path to a program
+that already exists and works. The index is plain markdown — that file *is* the lane. Programs
+live in `bin/`, environments in `venvs/`.
+
+On this machine the live index is `~/.agents/llamp/llamp.md` (a symlink into the repo checkout).
+Read it before writing a script that might do the same job.
+
+## The two hooks, as habits
+
+- **Pre-task:** read the index (or run `bin/llamp-index check "<the task you are starting>"`).
+  If an entry is in scope, USE its `bin` and read that program's `--help` instead of writing code.
+- **Post-task:** sweep the scratch dirs (`/tmp/opencode`, `~/.cache/opencode/tmp` — tmpfs is
+  cleared at reboot, the cache dir is aged 7 d, so the window is days, not forever). If a script
+  outlived its task and generalizes, add it to the index. `bin/llamp-index review` prints a
+  verdict per script: `NEW` or `UPDATE <existing name>`. Deciding whether it generalizes is yours;
+  the tool never promotes on your behalf.
+
+## Entry format
+
+One `### name` section, one field per line. Keep the field names exactly:
+
+```markdown
+### gguf-sections
+- what: GGUF byte accountant — section account, KV metadata, tensor dims+dtype+offsets, payload sha256
+- when: any GGUF correctness or size question; before hand-writing ANY GGUF byte scanner
+- bin: /home/aaron/.local/bin/gguf-sections
+- env: none (stdlib only)
+- selftest: selftests/gguf-sections.py
+- tier: measured
+- notes: total file size is NOT a correctness signal; the anchor is (n_tensors, payload region)
+- updated: 2026-11-30T00:00:00
+```
+
+## Rules that keep it honest
+
+1. **Prefer editing an entry to adding one.** A new capability is usually a new *feature of an
+   existing program* — the GGUF byte accountant gained `--keys`/`--tensors`/`--sha`; it never forked
+   into four.
+2. **Never copy a program that has a canonical home.** Index the path where it lives (`bin-external`
+   in the CLI's terms); the original owns the bug fixes. Copying forks it.
+3. **Probe before trusting.** A `selftest` is a script that runs the bin on a real sample and fails
+   loudly. A failing probe means *do not use that llamp* until the bin or its probe is fixed — drift
+   (a moved path, a renumbered enum, a broken build) is normal, and the probe is what makes it visible.
+   An entry with no probe has a tier that is a claim, not a measurement.
+4. **Portability first: stdlib-only, no runtime.** An llamp is markdown plus an existing program. If
+   a program needs an environment, its launcher names the interpreter by absolute path
+   (`venvs/<name>/bin/python`), the **lock** travels and the venv never does — see `venvs/README.md`.
+5. **Tiers:** `self-only` (used once, by me) → `measured` (its selftest passes today) →
+   `closed-form` (the rule is stated, inputs and units pinned). Widening a bin's parameters is a
+   version bump; so is changing its `env:`, and both need a probe run before the entry is trusted again.
+
+## The optional CLI
+
+`bin/llamp-index` is deterministic bookkeeping only — no model calls, stdlib only:
+`list check review add update selftest envs`. It exists so the index cannot accumulate typos (it
+refuses to index a `bin` or `selftest` path that is not there, and rewrites sections rather than
+regenerating prose). Nothing here requires it: hand-editing `llamp.md` is a valid workflow, and a
+failing probe is the real safety net.

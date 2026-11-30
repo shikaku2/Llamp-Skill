@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""llamp-index — the deterministic bookkeeping half of the llamp protocol.
+
+The index (`../llamp.md`) is the shareable artifact: plain markdown, one section per llamp,
+one field per line. This tool parses it, screens tasks against it, hunts promotion candidates
+in scratch, and mutates it ONLY through explicit subcommands — validating that every declared
+`bin` and `selftest` path exists, so a typo cannot silently turn an llamp into a rumour.
+
+Stdlib only, on purpose: this thing has to run on a machine where nothing is installed,
+which is the same reason `gguf-sections` is stdlib-only. A venv never travels (its
+pyvenv.cfg and shebangs hardcode absolute paths), so `envs` reports and repairs environments
+from their lock files instead of assuming they exist.
+
+Zero model calls: `check` scores by token overlap against the index's own what/when lines,
+which on a handful of well-named entries beats any embedding router (and skips the
+measured mis-route-grows-with-N problem entirely). The judgement "is this script general?"
+is deliberately left to the caller: this tool lists candidates and refuses to promote.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent          # .../.agents/llamp
+DEFAULT_INDEX = HERE / "llamp.md"
+BIN_DIR = HERE / "bin"
+VENV_DIR = HERE / "venvs"
+
+FIELDS = ("what", "when", "bin", "env", "selftest", "tier", "notes", "updated", "bin-external")
+STOP = set("""a an the and or of for to in on it this that with from than how what why when where
+which is are do does did you i we they can could should would will use using my please just
+really very some other new one two get uses used make making thing things stuff""".split())
+
+
+def toks(s: str) -> list:
+    return [t for t in re.findall(r"[a-z0-9_]+", s.lower()) if len(t) > 2 and t not in STOP]
+
+
+# --------------------------------------------------------------------------- index parsing
+
+def parse_index(path: Path) -> list:
+    entries, cur = [], None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^###\s+(\S+)\s*$", line)
+        if m:
+            if cur:
+                entries.append(cur)
+            cur = {"name": m.group(1), "_line": len(entries)}
+            continue
+        if cur is None:
+            continue
+        m = re.match(r"^-\s+([a-z][a-z_-]*):\s?(.*)$", line)
+        if m and m.group(1) in FIELDS:
+            cur[m.group(1)] = m.group(2).strip()
+    if cur:
+        entries.append(cur)
+    return entries
+
+
+def render(entries: list) -> str:
+    out = []
+    for e in entries:
+        out.append(f"### {e['name']}")
+        for f in FIELDS:
+            if f in e and e[f]:
+                out.append(f"- {f}: {e[f]}")
+        out.append("")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- screening
+
+def score(e: dict, q_toks: set) -> float:
+    q = set(q_toks)
+    s = 0.0
+    s += 3.0 * len(q & set(toks(e.get("name", ""))))
+    s += 2.0 * len(q & set(toks(e.get("when", ""))))
+    s += 1.0 * len(q & set(toks(e.get("what", ""))))
+    return s
+
+
+def coding_density(text: str) -> int:
+    """T30's coding-term density gate, cheap: file extensions, flags, format nouns."""
+    ext = re.findall(r"\b\w+\.(?:py|sh|gguf|json|jsonl|csv|lock|ipynb|toml|yaml|ts|tsx)\b", text)
+    flags = re.findall(r"(?<!\w)--[a-z][\w-]+", text)
+    nouns = re.findall(r"\b(?:cli|api|regex|parser|schema|binary|format|bytes|header|payload|"
+                       r"tensor|quant|venv|wheel|module|import|stdlib|bytecode|dump|scan)\b",
+                       text.lower())
+    return len(ext) + len(flags) + len(nouns)
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_list(a) -> int:
+    es = parse_index(Path(a.index))
+    if getattr(a, "json", False):
+        print(json.dumps(es, indent=1))
+        return 0
+    if not es:
+        print("(index empty)")
+        return 0
+    for e in es:
+        print(f"{e['name']:22s} [{e.get('tier', '?')}] {e.get('what', '')[:70]}")
+        print(f"{'':22s} when: {e.get('when', '')[:86]}")
+        print(f"{'':22s} bin : {e.get('bin', '')}")
+    return 0
+
+
+def cmd_check(a) -> int:
+    es = parse_index(Path(a.index))
+    q_toks = set(toks(a.text))
+    scored = sorted(((score(e, q_toks), e) for e in es), key=lambda x: -x[0])
+    hits = [(s, e) for s, e in scored if s >= 2.0]
+    if getattr(a, "json", False):
+        print(json.dumps([{"name": e["name"], "score": round(s, 2), "bin": e.get("bin", ""),
+                          "when": e.get("when", "")} for s, e in hits], indent=1))
+        return 0 if hits else 2
+    if not hits:
+        d = coding_density(a.text)
+        print("NO LLAMP APPLICABLE"
+              + (f"  (coding-term density {d}: this task is WRITING code \u2013 if the script it"
+                 " needs already exists, run: llamp-index review --dir …)" if d >= 3 else ""))
+        return 2
+    print(f"{len(hits)} llamp(s) in scope:")
+    for s, e in hits:
+        print(f"  {e['name']} score {s:.1f}  tier {e.get('tier', '?')}  bin {e.get('bin', '?')}")
+        print(f"    when: {e.get('when', '')}")
+        if e.get("bin-external") == "true":
+            print("      [external bin \u2013 registered in place; never copy it, its canonical home "
+                  "owns the bug fixes]")
+    return 0
+
+
+def _probe(path: str) -> tuple:
+    """Is the program actually there, and actually runnable? Three states.
+
+    `ok-interp` exists because most bins are interpreter-run source files (`python3 x.py`,
+    `bash x.sh`) rather than chmod +x executables; refusing them would refuse the honest
+    majority of the index. It is a warning state, not a failure: the note tells you how to
+    launch it, because a name that is not executable is not a command.
+    """
+    p = Path(os.path.expanduser(path))
+    if not p.exists():
+        return ("MISSING", str(p))
+    if os.access(p, os.X_OK):
+        return ("ok", str(p))
+    head = ""
+    try:
+        head = p.read_text(encoding="utf-8", errors="ignore")[:2]
+    except OSError:
+        pass
+    if head == "#!" or p.suffix in (".py", ".sh"):
+        return ("ok-interp", str(p))
+    return ("NOT-EXECUTABLE", str(p))
+
+
+def good(st: str) -> bool:
+    return st in ("ok", "ok-interp")
+
+
+def cmd_review(a) -> int:
+    """Scratch sweep: scripts that outlived their task. Lists only \u2013 promotion needs you."""
+    es = parse_index(Path(a.index))
+    known = {Path(os.path.expanduser(e.get("bin", ""))) for e in es}
+    roots = [Path(os.path.expanduser(d)) for d in a.dirs]
+    seen = 0
+    for root in roots:
+        if not root.is_dir():
+            print(f"(skip, no such dir: {root})")
+            continue
+        for p in sorted(root.rglob("*")):
+            try:
+                if not p.is_file() or p.suffix not in (".py", ".sh") or p.stat().st_size > 400_000:
+                    continue
+                head = p.read_text(encoding="utf-8", errors="ignore")[:4000]
+            except OSError:
+                continue
+            if p in known:
+                continue
+            doc = ""
+            m = re.search(r'"""(.*?)"""', head, re.S) or re.search(r"^#\s*(.+)$", head, re.M)
+            if m:
+                doc = " ".join(m.group(1).split())[:110]
+            c_toks = set(toks(p.stem)) | set(toks(doc))
+            # key= only: comparing the (score, entry) tuples directly raises TypeError
+            # when two entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
+            best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
+            verdict = f"UPDATE {best[1]['name']}" if best[0] >= 3.0 else "NEW"
+            print(f"{verdict:5s} {p}  ({p.stat().st_size} B, "
+                  f"{time.strftime('%Y-%m-%d', time.localtime(p.stat().st_mtime))})")
+            print(f"      {doc or '(no docstring/leading comment)'}")
+            if verdict.startswith("UPDATE"):
+                print(f"      overlaps {best[1]['name']} score {best[0]:.1f} \u2013 extend that bin, "
+                      f"do not fork it")
+            elif best[0] >= 2.0:
+                print(f"      best overlap {best[1]['name']} {best[0]:.1f}, under the 3.0 floor "
+                      f"(one shared noun) \u2013 treat as NEW unless you disagree")
+            seen += 1
+    print(f"\n{seen} candidate(s). Deciding whether one is general is YOUR call; adding it is "
+          f"llamp-index add/update, and llamp-index selftest is what keeps the index honest.")
+    return 0
+
+
+def cmd_add(a) -> int:
+    path = Path(a.index)
+    es = parse_index(path)
+    if any(e["name"] == a.name for e in es):
+        print(f"REFUSE: {a.name} is already an llamp \u2013 use: llamp-index update --name {a.name} …")
+        return 1
+    if not a.what or not a.when or not a.bin:
+        print("REFUSE: --what, --when and --bin are all required")
+        return 1
+    st, resolved = _probe(a.bin)
+    if not good(st):
+        print(f"REFUSE: bin is {st} ({resolved}) \u2013 the index must not name a program that is not there")
+        return 1
+    if st == "ok-interp":
+        print(f"note: bin is not executable, registered as an interpreter-run script: {resolved}\n"
+              f"      run it as: python3 {resolved}   (or chmod +x it; the note is why it is not a command)")
+    entry = {"name": a.name, "what": a.what, "when": a.when, "bin": str(resolved),
+             "tier": a.tier or "self-only",
+             "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    inside = Path(os.path.realpath(resolved)).is_relative_to(BIN_DIR.resolve())
+    if not inside:
+        entry["bin-external"] = "true"
+        print(f"note: registered IN PLACE, not copied: {resolved}\n"
+              f"      (copying an installed tool forks it; its canonical home owns the bug fixes)")
+    if a.selftest:
+        sst, sres = _probe(a.selftest)
+        if not good(sst):
+            print(f"REFUSE: selftest is {sst} ({sres})")
+            return 1
+        entry["selftest"] = str(sres)
+    if a.env:
+        entry["env"] = a.env
+    if a.notes:
+        entry["notes"] = a.notes
+    text = path.read_text(encoding="utf-8")
+    body = render([entry])
+    # entries live below the marker; appending keeps every prior line byte-identical,
+    # which is what makes a two-branch index merge-free when a peer edits the list
+    new = text.rstrip() + "\n\n" + body.rstrip() + "\n"
+    tmp = path.with_suffix(".md.tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.replace(tmp, path)
+    print(f"ADDED {a.name} (tier {entry['tier']})")
+    return 0
+
+
+def cmd_update(a) -> int:
+    path = Path(a.index)
+    es = parse_index(path)
+    target = next((e for e in es if e["name"] == a.name), None)
+    if target is None:
+        print(f"REFUSE: no llamp named {a.name}. Add it with: llamp-index add --name {a.name} …")
+        return 1
+    changed = []
+    for f in ("what", "when", "tier", "notes"):
+        v = getattr(a, f)
+        if v:
+            target[f] = v
+            changed.append(f)
+    if a.bin:
+        st, resolved = _probe(a.bin)
+        if not good(st):
+            print(f"REFUSE: bin is {st} ({resolved})")
+            return 1
+        target["bin"] = str(resolved)
+        target["bin-external"] = "true" if not Path(os.path.realpath(resolved)).is_relative_to(
+            BIN_DIR.resolve()) else "false"
+        changed.append("bin")
+        if st == "ok-interp":
+            print(f"note: bin is not executable \\u2013 launch it with its interpreter, not as a command")
+    if a.selftest:
+        st, resolved = _probe(a.selftest)
+        if not good(st):
+            print(f"REFUSE: selftest is {st} ({resolved})")
+            return 1
+        target["selftest"] = str(resolved)
+        changed.append("selftest")
+    if a.env:
+        target["env"] = a.env
+        changed.append("env")
+        print("note: env changed \u2013 run llamp-index selftest before trusting this entry again")
+    if not changed:
+        print("nothing to change")
+        return 0
+    target["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    changed.append("updated")
+    text = path.read_text(encoding="utf-8")
+    # MULTILINE only: with DOTALL the field-line group would swallow the FOLLOWING sections
+    # (measured: an update once deleted every entry below the one being edited)
+    pat = re.compile(r"(?m)^### " + re.escape(a.name) + r"[ \t]*\n(?:-[ \t]+[a-z][a-z_-]*:[^\n]*\n?)*")
+    if not pat.search(text):
+        print("REFUSE: could not locate the section to rewrite (index edited by hand?)")
+        return 1
+    new = pat.sub(render([target]) + "\n", text, count=1)
+    tmp = path.with_suffix(".md.tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.replace(tmp, path)
+    print(f"UPDATED {a.name}: {', '.join(changed)}")
+    return 0
+
+
+def cmd_selftest(a) -> int:
+    es = parse_index(Path(a.index))
+    if a.name:
+        es = [e for e in es if e["name"] == a.name]
+    bad = 0
+    for e in es:
+        st, resolved = _probe(e.get("bin", ""))
+        if not good(st):
+            print(f"BROKEN   {e['name']}: bin {st} ({resolved}) \u2013 unregister or fix the path")
+            bad += 1
+            continue
+        probe = e.get("selftest") or ""
+        if not probe or probe == "-":
+            print(f"NO PROBE {e['name']}: no selftest declared \u2013 its tier is a claim, not a measurement")
+            continue
+        pst, pres = _probe(probe)
+        if not good(pst):
+            print(f"BROKEN   {e['name']}: selftest {pst} ({pres})")
+            bad += 1
+            continue
+        try:
+            argv = [pres] if os.access(pres, os.X_OK) else (
+                [sys.executable, pres] if pres.endswith(".py") else ["/bin/sh", pres])
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+        except Exception as exc:
+            print(f"STALE    {e['name']}: selftest could not run ({type(exc).__name__})")
+            bad += 1
+            continue
+        if r.returncode != 0:
+            tail = " | ".join(l.strip() for l in (r.stderr + r.stdout).splitlines()[-3:])
+            print(f"STALE    {e['name']}: probe failed rc={r.returncode} \u2013 DO NOT trust this llamp "
+                  f"until the bin or its probe is fixed ({tail[:200]})")
+            bad += 1
+        else:
+            print(f"OK       {e['name']}  tier {e.get('tier', '?')}  probe passed"
+                  + ("  (bin ok-interp: run it with its interpreter)" if st == "ok-interp" else ""))
+    if bad:
+        print(f"\n{bad} entry(s) need attention. The index is not edited automatically \u2013 "
+              "demote the tier or fix the bin, deliberately.")
+    return 1 if bad else 0
+
+
+def cmd_envs(a) -> int:
+    es = parse_index(Path(a.index))
+    need, notes = {}, []
+    for e in es:
+        raw = (e.get("env") or "").strip()
+        if not raw:
+            continue
+        if re.match(r"^[A-Za-z0-9._-]+$", raw):
+            need.setdefault(raw, []).append(e["name"])
+        elif raw.lower().startswith("none"):
+            continue                     # a portability note, not an environment request
+        else:
+            notes.append((e["name"], raw))   # free-form: report it, never invent a venv from prose
+    venvs = sorted(p.name for p in VENV_DIR.glob("*") if p.is_dir()) if VENV_DIR.is_dir() else []
+    locks = sorted(p.name for p in VENV_DIR.glob("*.lock")) if VENV_DIR.is_dir() else []
+    print(f"venv dir: {VENV_DIR}\n  envs declared by the index: {', '.join(sorted(need)) or 'none'}")
+    print(f"  venvs present: {', '.join(venvs) or 'none'}   lock files: {', '.join(locks) or 'none'}")
+    for name, raw in notes:
+        print(f"  env note on {name}: {raw!r} \u2013 free-form; a venv name must be one bare token")
+    for name in venvs:
+        cfg = VENV_DIR / name / "pyvenv.cfg"
+        if cfg.exists():
+            home = re.search(r"^home\s*=\s*(.+)$", cfg.read_text(errors="ignore"), re.M)
+            if home and not Path(home.group(1).strip()).exists():
+                print(f"  BROKEN   {name}: pyvenv.cfg home={home.group(1).strip()} does not exist \u2013 "
+                      f"recreate it, never copy it: uv venv {VENV_DIR}/{name} && "
+                      f"uv pip install -r {VENV_DIR}/{name}.lock")
+            else:
+                print(f"  ok       {name}")
+    for name, users in sorted(need.items()):
+        if name in venvs:
+            continue
+        lock = VENV_DIR / f"{name}.lock"
+        if lock.exists():
+            print(f"  ENV MISSING {name} (used by {', '.join(users)}): recreate with "
+                  f"uv venv {VENV_DIR}/{name} && uv pip install -p {VENV_DIR}/{name}/bin/python "
+                  f"-r {lock}")
+        else:
+            print(f"  ENV MISSING {name} (used by {', '.join(users)}): no lock file yet \u2013 write "
+                  f"{lock} first, then the uv recipe; or run it ephemerally: uv run --with '<dist>' \u2013 "
+                  f"see {VENV_DIR}/README.md")
+    return 0
+
+
+# --------------------------------------------------------------------------- main
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="llamp-index", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--index", default=str(DEFAULT_INDEX), help="path to llamp.md")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("list"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_list)
+    p = sub.add_parser("check"); p.add_argument("text"); p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_check)
+    p = sub.add_parser("review")
+    p.add_argument("--dir", dest="dirs", nargs="*",
+                   default=["/tmp/opencode", os.path.expanduser("~/.cache/opencode/tmp")])
+    p.set_defaults(func=cmd_review)
+    p = sub.add_parser("add")
+    p.add_argument("--name"); p.add_argument("--what"); p.add_argument("--when"); p.add_argument("--bin")
+    p.add_argument("--selftest"); p.add_argument("--env"); p.add_argument("--tier"); p.add_argument("--notes")
+    p.set_defaults(func=cmd_add)
+    p = sub.add_parser("update")
+    p.add_argument("--name"); p.add_argument("--bin")
+    for f in ("what", "when", "tier", "notes", "selftest", "env"):
+        p.add_argument(f"--{f}")
+    p.set_defaults(func=cmd_update)
+    p = sub.add_parser("selftest"); p.add_argument("name", nargs="?", default="")
+    p.set_defaults(func=cmd_selftest)
+    p = sub.add_parser("envs"); p.set_defaults(func=cmd_envs)
+
+    a = ap.parse_args()
+    if not Path(a.index).exists():
+        print(f"index not found: {a.index}")
+        return 1
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

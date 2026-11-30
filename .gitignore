@@ -1,0 +1,8 @@
+# Environments are build artifacts, not content: the lock travels, the tree never does
+# (a venv hardcodes absolute paths in pyvenv.cfg and every script shebang).
+venvs/*
+!venvs/README.md
+!venvs/*.lock
+
+__pycache__/
+*.pyc
