@@ -201,41 +201,29 @@ def good(st: str) -> bool:
 def cmd_review(a) -> int:
     """Scratch sweep: scripts that outlived their task. Lists only \u2013 promotion needs you."""
     es = parse_index(Path(a.index))
-    known = {Path(os.path.expanduser(e.get("bin", ""))) for e in es}
     roots = [Path(os.path.expanduser(d)) for d in a.dirs]
-    seen = 0
-    for root in roots:
-        if not root.is_dir():
-            print(f"(skip, no such dir: {root})")
-            continue
-        for p in sorted(root.rglob("*")):
-            try:
-                if not p.is_file() or p.suffix not in (".py", ".sh") or p.stat().st_size > 400_000:
-                    continue
-                head = p.read_text(encoding="utf-8", errors="ignore")[:4000]
-            except OSError:
-                continue
-            if p in known:
-                continue
-            doc = _doc_of(head)
-            c_toks = set(toks(p.stem)) | set(toks(doc))
-            # key= only: comparing the (score, entry) tuples directly raises TypeError
-            # when two entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
-            best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
-            verdict = f"UPDATE {best[1]['name']}" if best[0] >= 3.0 else "NEW"
-            print(f"{verdict:5s} {p}  ({p.stat().st_size} B, "
-                  f"{time.strftime('%Y-%m-%d', time.localtime(p.stat().st_mtime))})")
-            print(f"      {doc or '(no docstring/leading comment)'}")
-            if verdict.startswith("UPDATE"):
-                print(f"      overlaps {best[1]['name']} score {best[0]:.1f} \u2013 extend that bin, "
-                      f"do not fork it")
-            elif best[0] >= 2.0:
-                print(f"      best overlap {best[1]['name']} {best[0]:.1f}, under the 3.0 floor "
-                      f"(one shared noun) \u2013 treat as NEW unless you disagree")
-            seen += 1
-    print(f"\n{seen} candidate(s). Deciding whether one is general is YOUR call; adding it is "
-          f"llamp-index add/update, and llamp-index selftest is what keeps the index honest.")
+    missing = [str(r) for r in roots if not r.is_dir()]
+    cands = scan_scratch(roots, es, [])
+    for c in cands:
+        print(f"{c['verdict']:6s} {c['path']}  ({c['size']} B, {c['mtime']})")
+        print(f"      {c['doc'] or '(no docstring/leading comment)'}")
+        if c["overlap"]:
+            print(f"      overlaps {c['overlap']} score {c['score']} \u2013 extend that bin, do not fork it")
+    if missing:
+        print(f"(skipped, no such dir: {', '.join(missing)})")
+    print(f"\n{len(cands)} candidate(s). Deciding whether one is general is YOUR call; adding it is "
+          f"llamp-index add/update, or queue it: llamp-index pending refresh.")
     return 0
+
+
+def _append_entry(path: Path, entry: dict) -> None:
+    """Append one entry, leaving every earlier line byte-identical (merge-friendly for a peer
+    editing the same index): entries live below the marker, so two branches append cleanly."""
+    body = render([entry])
+    tmp = path.with_suffix(".md.tmp")
+    tmp.write_text(path.read_text(encoding="utf-8").rstrip() + "\n\n" + body.rstrip() + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def cmd_add(a) -> int:
@@ -272,14 +260,7 @@ def cmd_add(a) -> int:
         entry["env"] = a.env
     if a.notes:
         entry["notes"] = a.notes
-    text = path.read_text(encoding="utf-8")
-    body = render([entry])
-    # entries live below the marker; appending keeps every prior line byte-identical,
-    # which is what makes a two-branch index merge-free when a peer edits the list
-    new = text.rstrip() + "\n\n" + body.rstrip() + "\n"
-    tmp = path.with_suffix(".md.tmp")
-    tmp.write_text(new, encoding="utf-8")
-    os.replace(tmp, path)
+    _append_entry(path, entry)
     print(f"ADDED {a.name} (tier {entry['tier']})")
     return 0
 
@@ -766,6 +747,172 @@ def cmd_recover(a) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- sweep
+
+
+def scan_scratch(roots: list, es: list, declined: list) -> list:
+    """One sweep of the scratch dirs: scripts that outlived their task.
+
+    Declines and already-indexed bins are filtered INSIDE the scan, not by its callers, so
+    `review` and `pending refresh` cannot drift into offering different things, and a refused
+    script cannot reappear in the queue on the next sweep (the tombstone rule, same as every
+    other gate in this stack).
+    """
+    known = {str(Path(os.path.expanduser(e.get("bin", "")))) for e in es}
+    dead = {d["path"] for d in declined} | known
+    out = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*")):
+            try:
+                if not p.is_file() or p.suffix not in (".py", ".sh") or p.stat().st_size > 400_000:
+                    continue
+                head = p.read_text(encoding="utf-8", errors="ignore")[:4000]
+            except OSError:
+                continue
+            if str(p) in known or p.stem == "__pycache__":
+                continue
+            doc = _doc_of(head)
+            c_toks = set(toks(p.stem)) | set(toks(doc))
+            # key= only: comparing (score, entry) tuples directly raises TypeError when two
+            # entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
+            best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
+            out.append({"path": str(p), "stem": p.stem, "size": p.stat().st_size,
+                        "mtime": time.strftime("%Y-%m-%d", time.localtime(p.stat().st_mtime)),
+                        "doc": doc,
+                        "verdict": ("UPDATE" if best[0] >= 3.0 else "NEW"),
+                        "overlap": (best[1]["name"] if best[0] >= 2.0 else ""),
+                        "score": round(best[0], 1)})
+    out.sort(key=lambda c: -c["size"])
+    return [c for c in out if c["path"] not in dead]
+
+
+# --------------------------------------------------------------------------- pending
+
+PENDING_DEFAULT = Path.home() / ".agents" / "llamp" / "pending.json"
+
+
+def _pending_path(a) -> Path:
+    return Path(os.path.expanduser(getattr(a, "pending", "") or PENDING_DEFAULT))
+
+
+def _pending_load(p: Path) -> dict:
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("candidates"), list):
+            d.setdefault("declined", [])
+            d.setdefault("generated", "")
+            return d
+    except Exception:
+        return {"generated": "", "candidates": [], "declined": []}
+
+
+def _pending_save(p: Path, store: dict) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(store, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _pending_print(store: dict) -> None:
+    cands = store.get("candidates", [])
+    if not cands:
+        print("(queue empty)")
+        return
+    for c in cands:
+        print(f"{c.get('i', 0):>3} {c['verdict']:6s} {c['path']}  ({c['size']} B, {c['mtime']})")
+        print(f"     {c['doc'] or '(no docstring/leading comment)'}")
+        if c.get("overlap"):
+            print(f"     overlaps {c['overlap']} {c['score']} \u2013 extend that bin, do not fork it")
+
+
+def cmd_pending(a) -> int:
+    """The queue a sidebar or a human can act on: refresh / approve N / deny N / clear.
+
+    Zero model calls. `approve` registers the script at tier `unreviewed`: the `what` is the
+    script's own docstring line and the `when` says where it was seen, so the file stops ageing
+    out of scratch without pretending a human named its task family. Refine it with
+    `update --when ...` (and a probe), and the tier rises. `deny` is a tombstone: that path is
+    never offered again.
+    """
+    p = _pending_path(a)
+    store = _pending_load(p)
+    es = parse_index(Path(a.index))
+    op, n = a.op or "show", a.n
+
+    if op == "refresh":
+        roots = [Path(os.path.expanduser(d)) for d in a.dirs]
+        cands = scan_scratch(roots, es, store.get("declined", []))
+        for i, c in enumerate(cands, 1):
+            c["i"] = i
+        store["candidates"] = cands
+        store["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        _pending_save(p, store)
+        print(f"{len(cands)} pending \u2013 {len(store.get('declined', []))} declined are skipped for good")
+        _pending_print(store)
+        return 0
+
+    if op in ("approve", "deny"):
+        cands = store.get("candidates", [])
+        if not n.isdigit():
+            print("REFUSE: needs a row number, e.g. pending approve 2")
+            return 1
+        row = next((c for c in cands if c.get("i") == int(n)), None)
+        if row is None:
+            rows = ", ".join(str(c.get("i")) for c in cands) or "none"
+            print(f"REFUSE: no pending row {n} (rows: {rows}; refresh to renumber)")
+            return 1
+        if op == "deny":
+            store.setdefault("declined", []).append(
+                {"path": row["path"], "when": time.strftime("%Y-%m-%dT%H:%M:%S")})
+            store["candidates"] = [c for c in cands if c.get("i") != int(n)]
+            _pending_save(p, store)
+            print(f"DENIED {row['path']} \u2013 declined forever, the sweep will not offer it again")
+            return 0
+        if not os.path.exists(row["path"]):
+            print(f"REFUSE: {row['path']} is gone from disk \u2013 refresh the queue first")
+            return 1
+        name = re.sub(r"[^a-z0-9-]", "-", row["stem"].lower())
+        if row["verdict"] == "UPDATE" and not a.force:
+            print(f"REFUSE: {row['path']} overlaps {row['overlap']} \u2013 extend that bin instead: "
+                  f"llamp-index update --name {row['overlap']} --bin {row['path']}   (or --force "
+                  f"to register it as its own entry)")
+            return 1
+        if any(e["name"] == name for e in es):
+            print(f"REFUSE: {name} is already an llamp \u2013 update that entry instead: "
+                  f"llamp-index update --name {name} --bin {row['path']}")
+            return 1
+        st, resolved = _probe(row["path"])
+        if not good(st):
+            print(f"REFUSE: bin is {st} ({resolved})")
+            return 1
+        entry = {"name": name, "what": row["doc"] or f"(undocumented: {row['stem']})",
+                 "when": f"seen in scratch ({row['path']}) \u2013 refine: which task family needs it",
+                 "bin": str(resolved), "tier": "unreviewed",
+                 "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if not Path(os.path.realpath(resolved)).is_relative_to(BIN_DIR.resolve()):
+            entry["bin-external"] = "true"
+        _append_entry(Path(a.index), entry)
+        store["candidates"] = [c for c in cands if c.get("i") != int(n)]
+        _pending_save(p, store)
+        print(f"APPROVED {name} (tier unreviewed) \u2013 the clock on that file has stopped; "
+              f"refine --when and add a probe to raise the tier")
+        return 0
+
+    if op == "clear":
+        store["candidates"] = []
+        _pending_save(p, store)
+        print(f"queue cleared ({len(store.get('declined', []))} declines kept)")
+        return 0
+
+    print(f"queue: generated {store.get('generated') or 'never'}")
+    _pending_print(store)
+    if store.get("declined"):
+        print(f"{len(store['declined'])} declined forever")
+    return 0
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -812,6 +959,16 @@ def main() -> int:
                    help="command-line model: candidates arrive as JSON on stdin; its what/when lines"
                         " are shown as suggestions, never applied")
     p.set_defaults(func=cmd_seed)
+
+    p = sub.add_parser("pending")
+    p.add_argument("op", nargs="?", default="show")
+    p.add_argument("n", nargs="?", default="")
+    p.add_argument("--pending", default="", help="queue file (default ~/.agents/llamp/pending.json)")
+    p.add_argument("--force", action="store_true",
+                   help="register as its own entry even when it overlaps an existing llamp")
+    p.add_argument("--dir", dest="dirs", nargs="*",
+                   default=["/tmp/opencode", os.path.expanduser("~/.cache/opencode/tmp")])
+    p.set_defaults(func=cmd_pending)
 
     p = sub.add_parser("recover")
     p.add_argument("path")
