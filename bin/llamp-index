@@ -18,6 +18,7 @@ is deliberately left to the caller: this tool lists candidates and refuses to pr
 """
 import argparse
 import json
+import hashlib
 import os
 import re
 import sqlite3
@@ -646,7 +647,7 @@ def cmd_seed(a) -> int:
     for r in cands:
         print(f"{r['verdict']:6s} {r['path']}")
         print(f"       {r['writes']} write / {r['edits']} edit, {r['size']} B, via {r['via']}"
-              + ("" if r["exists"] else "  \u2013 GONE: cannot index; regenerate first"))
+              + ("" if r["exists"] else "  \u2013 GONE on disk: recover it with llamp-index recover first"))
         if r["tracked"]:
             print("       git-tracked source \u2013 already versioned: indexing it is for discovery, not survival")
         print(f"       {r['doc'] or '(no docstring/leading comment)'}")
@@ -681,6 +682,87 @@ def cmd_seed(a) -> int:
             print(f"    llamp-index add --name {name} --bin {r['path']} "
                   f"--what '<FILL: what it computes>' --when '<FILL: task family>' "
                   f"--tier self-only")
+    return 0
+
+
+# --------------------------------------------------------------------------- recover
+
+
+def _open_db(a) -> sqlite3.Connection:
+    db = Path(os.path.expanduser(a.db)) if getattr(a, "db", "") else next(
+        (Path(os.path.expanduser(p)) for p in DB_PROBES if Path(os.path.expanduser(p)).exists()), None)
+    if db is None or not db.exists():
+        print(f"REFUSE: no session DB found. Tried: {', '.join(DB_PROBES)} \u2013 other harnesses are not\n"
+              f"      wired yet; pass --db <path> for a SQLite session store with session_part(type,data).")
+        return None
+    return sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
+
+
+def cmd_recover(a) -> int:
+    """Rebuild a file that aged out of scratch from the session DB.
+
+    Nothing in the DB is aged away (checked the source: no age-based delete of session rows, WAL
+    pragmas only, and tmpfiles ages caches, not `~/.local/share/opencode`), so every `write` part still
+    holds the file's full content and every `edit` part holds its `oldString`/`newString`. Replaying
+    them in time order rebuilds the last state the model had. Edits that no longer match are counted
+    and reported \u2013 a partial reconstruction is never presented as a clean one.
+    """
+    con = _open_db(a)
+    if con is None:
+        return 1
+    rows, writes, edits = [], 0, 0
+    for raw, _ord, _tc in con.execute(
+            "select data, ordinal, time_created from session_part where type='tool' "
+            "order by time_created, ordinal"):
+        try:
+            j = json.loads(raw)
+        except Exception:
+            continue
+        inp = (j.get("state") or {}).get("input") or {}
+        if str(inp.get("path", "")) != a.path and os.path.realpath(str(inp.get("path", ""))) != a.path:
+            continue
+        name = j.get("name")
+        if name not in ("write", "edit"):
+            continue
+        rows.append((raw, name))
+        writes += name == "write"
+        edits += name == "edit"
+    if not rows:
+        print(f"REFUSE: no write/edit part for {a.path} in the DB \u2013 the file was authored by some other\n"
+              f"      means (shell heredoc, another tool), or the path differs; seed labels those via shell")
+        return 1
+    # rows arrive in (time_created, ordinal) order: the order the model actually wrote them
+    content, applied, missed = None, 0, 0
+    for raw, name in rows:
+        j = json.loads(raw)
+        inp = (j.get("state") or {}).get("input") or {}
+        if name == "write":
+            content = inp.get("content") or ""
+            continue
+        if content is None:
+            missed += 1
+            continue
+        old, new = inp.get("oldString", ""), inp.get("newString", "")
+        if old in content:
+            content = content.replace(old, new, 1)
+            applied += 1
+        else:
+            missed += 1
+    dest = a.out or ""
+    if not dest:
+        if os.path.exists(a.path):
+            print(f"REFUSE: {a.path} exists \u2013 pass --out to rebuild alongside it instead of clobbering")
+            return 1
+        if not Path(a.path).parent.is_dir():
+            print(f"REFUSE: parent dir {Path(a.path).parent} is gone too \u2013 pass --out <path>")
+            return 1
+        dest = a.path
+    Path(dest).write_text(content, encoding="utf-8")
+    print(f"RECOVERED {dest}  {len(content.encode())} B  {writes} write / {edits} edit replayed "
+          f"({applied} applied, {missed} did not match \u2013 {'exact' if not missed else 'PARTIAL'})")
+    print(f"  sha256 {hashlib.sha256(content.encode()).hexdigest()}")
+    if dest.endswith(".py"):
+        print("  verify: python3 -m py_compile " + dest)
     return 0
 
 
@@ -730,6 +812,12 @@ def main() -> int:
                    help="command-line model: candidates arrive as JSON on stdin; its what/when lines"
                         " are shown as suggestions, never applied")
     p.set_defaults(func=cmd_seed)
+
+    p = sub.add_parser("recover")
+    p.add_argument("path")
+    p.add_argument("--db", default="")
+    p.add_argument("--out", default="", help="rebuild somewhere else instead of the original path")
+    p.set_defaults(func=cmd_recover)
 
     a = ap.parse_args()
     if not Path(a.index).exists():
