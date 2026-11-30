@@ -30,7 +30,13 @@ never duplicates), symlinks the skill into `~/.agents/skills/llamp/SKILL.md` and
 `~/.agents/llamp/`. **They are symlinks: one copy of every file, so index edits are commits in the
 checkout and a peer's pull is your update.** `venvs/` is created as a *real* directory, because
 environments never travel. A target that exists and is not that link prints `CONFLICT` and is left
-alone until `--force`. Verify with `llamp-index selftest`.
+alone until `--force`.
+
+`--link-bins` additionally puts a PATH symlink (in `--path-dir`, default `~/.local/bin`) behind every
+IN-LANE bin, named after the file — `gguf-sections`, `ksmprofit.py` — so the commands are invocable
+on a machine that has never seen this repo, still without the lane holding a second copy of them.
+What `install` does is symlinks plus one appended blurb: it copies nothing, rewrites no config file,
+and prints what it refuses. Verify with `llamp-index selftest`.
 
 Doing it by hand is still fine — point your harness at `SKILL.md`, keep `llamp.md` where you like.
 
@@ -110,7 +116,7 @@ dtype-enum lookup, so a drift in the tool shows up here instead of in someone's 
 | form | meaning | examples |
 |---|---|---|
 | `bin: bin/ksmprofit.py` — RELATIVE to the index | the lane owns the source: versioned in this repo, and a clone resolves it inside its own checkout. The command on the box is a **symlink** into the lane, so there is still exactly one copy of the file | `gguf-sections` (`~/.local/bin/gguf-sections` → `bin/gguf-sections`), `ksm-profit` (`~/ksmprofit.py` → `bin/ksmprofit.py`) |
-| `bin: /home/aaron/…` with `bin-external: true` | the program has a home the lane does not own; the index records that path, and the original owns its bug fixes | the five `cpt-lora-dpo-trainer/scripts/*` entries |
+| `bin: /abs/path` (or `~/…`) with `bin-external: true` | the program has a home the lane does not own; the index records that path, and the original owns its bug fixes | the five `cpt-lora-dpo-trainer/scripts/*` entries |
 
 `llamp-index selftest` proves the first form survives a clone: copy this repo to a fresh directory
 and run `--index <clone>/llamp.md selftest` — both in-lane bins resolve against the index, not against
@@ -121,7 +127,7 @@ this machine, and both probes pass there.
 Deterministic bookkeeping only — stdlib, zero model calls — so the index cannot quietly accumulate
 rumours: `add`/`update` refuse to name a `bin` or `selftest` that is not on disk, `check` screens a
 task against the index's own `what`/`when` lines, `review` sweeps scratch and says `NEW` or
-`UPDATE <existing>`, `selftest` reports `OK / NO PROBE / STALE`, `pending refresh/approve N/deny N/clear`
+`UPDATE <existing>`, `selftest` reports `OK / NO SAMPLE / NO PROBE / STALE / BROKEN`, `pending refresh/approve N/deny N/clear`
 holds the queue a human or the sidebar acts on.
 
 Hand-editing `llamp.md` is a completely valid workflow; the CLI is a convenience, and a passing
@@ -133,7 +139,7 @@ A script written in session A is invisible to session B unless something swept t
 in between — and the 7-day `tmpfiles` clock started when you wrote it, not when you indexed it. So
 `llamp-index pending refresh` walks `/tmp/opencode` and `~/.cache/opencode/tmp`, drops declines and
 already-indexed bins, and writes `~/.agents/llamp/pending.json`. `opencode/llamp-review/tui.tsx` shows
-the counts in the sidebar (`LLAMP 27 skills · 6 llamps (1 measured) · 3 pending`) and a click opens
+the counts in the sidebar (`LLAMP 27 skills · 7 llamps (2 measured) · 3 pending`) and a click opens
 three sections, in the order the work happens:
 
 | section | what a click does |
@@ -147,11 +153,14 @@ says where it was seen, which stops the clock without pretending a human named t
 Denying is permanent. Both call the same gated CLI a human would type; the plugin never edits `llamp.md`.
 
 The plugin can run probes, and does: `llamp-index selftest --json` is deterministic subprocess
-fixtures with **zero model calls**, measured 0.22 s for a 6-entry index, so the sidebar can honestly
-say "6 llamps, **1** measured" instead of "6 llamps". Verdicts are cached 20 s while `llamp.md` is
-unchanged and re-run after any approve, so the numbers on screen belong to the index on screen. An
-entry with no probe renders as `NO PROBE` — its tier is a claim, and the UI refuses to dress it up
-as a measurement. Sorted attention-first: `BROKEN`/`STALE`, then `NO PROBE`, then `OK`.
+fixtures with **zero model calls**, measured 0.55 s for this 7-entry index (two probes, one of them
+running against a real 37 MiB GGUF), so the sidebar can honestly say "7 llamps, **2** measured"
+instead of "7 llamps". Verdicts are cached 20 s while `llamp.md` is
+unchanged and re-run after any approve, so the numbers on screen belong to the index on screen.
+Two states mean "unverified", and the UI refuses to dress either one up as a measurement: `NO PROBE`
+(the entry never declared one, so its tier is a claim) and `NO SAMPLE` (a probe that exits **2**: it
+could not measure *here* — no sample file, no privilege — which says nothing about the bin). Sorted
+attention-first: `BROKEN`/`STALE`, then `NO SAMPLE`/`NO PROBE`, then `OK`.
 
 Two rules that only matter once you use this for a week, both regression-tested in
 `selftests/llamp-index.py`:

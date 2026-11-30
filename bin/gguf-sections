@@ -65,6 +65,7 @@ tensor's implied size is *bigger* than the room the file gives it — that is a 
 breakage, not padding.
 """
 
+import glob
 import hashlib
 import json
 import os
@@ -83,35 +84,78 @@ GGML_TYPE_SNAPSHOT = {
     41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3",
 }
 
-GGML_H_CANDIDATES = [
-    "/home/aaron/llamacpp/llama.cpp/ggml/include/ggml.h",
-    "/home/aaron/llamacpp/llama.cpp/build-rocm/ggml/include/ggml.h",
-]
+def ggml_h_candidates():
+    """Where a ggml.h may be, without baking in one machine's layout.
+
+    Where a ggml.h may be, without baking in one machine's layout: a BOUNDED search under
+    `$HOME` (one project level, `llama.cpp*`, plus its `build*` dirs), then the system include
+    dirs. Explicit overrides (`GGUF_SECTIONS_GGML_H`, `LLAMA_CPP_DIR`) are honoured ahead of
+    this list, and among these hits the caller keeps the header with the MOST enum entries.
+    A miss is not an error: the built-in enum table above answers every type this build has
+    ever emitted, and only a NEW dtype number shows up as an unresolved integer - which is
+    what `selftests/gguf-sections.py` checks, so drift is visible, not silent.
+    """
+    found = []
+    home = os.path.expanduser("~")
+    for pat in (f"{home}/*/llama.cpp*/ggml/include/ggml.h",
+                f"{home}/*/llama.cpp*/include/ggml.h",
+                f"{home}/*/llama.cpp*/build*/ggml/include/ggml.h",
+                f"{home}/*/llama.cpp*/build*/include/ggml.h"):
+        found += sorted(glob.glob(pat))[:4]
+    found += ["/usr/include/ggml.h", "/usr/local/include/ggml.h"]
+    return found
+
+
+def parse_ggml_enum(path: str):
+    """{int: name} from `enum ggml_type {…}` in one header; {} when it has no such enum."""
+    try:
+        text = open(path, "r", errors="replace").read()
+    except OSError:
+        return {}
+    m = re.search(r"enum\s+ggml_type\s*\{(.*?)\n\s*\};", text, re.S)
+    if not m:
+        return {}
+    table = {}
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if not line or line.startswith("//"):
+            continue                    # retired types stay in the file as comments
+        km = re.match(r"GGML_TYPE_(\w+)\s*=\s*(\d+)", line)
+        if km and km.group(1) != "COUNT":
+            table[int(km.group(2))] = km.group(1)
+    return table
 
 
 def load_ggml_types():
-    """enum ggml_type -> {int: name}, read from llama.cpp's ggml.h when it is present."""
-    for path in [os.environ.get("GGUF_SECTIONS_GGML_H")] + GGML_H_CANDIDATES:
+    """enum ggml_type -> {int: name}, read from llama.cpp's ggml.h when it is present.
+
+    An explicit `GGUF_SECTIONS_GGML_H` or `LLAMA_CPP_DIR` is honoured as written: the first file
+    that parses wins. Otherwise EVERY discovered header is parsed and the one with the MOST enum
+    entries wins, because "freshest" is precisely what this lookup is for - a stale header must
+    not hide a NEW dtype number. Where a system-wide install and several stale `llama.cpp-*`
+    checkouts coexist - common once a build directory has been copied around - the headers
+    disagree by an entry, so "first match" would silently choose an older enum.
+    """
+    explicit = [os.environ.get("GGUF_SECTIONS_GGML_H")]
+    env_dir = os.environ.get("LLAMA_CPP_DIR")
+    if env_dir:
+        explicit += [os.path.join(env_dir, p) for p in
+                     ("ggml/include/ggml.h", "include/ggml.h",
+                      "build/ggml/include/ggml.h", "build/include/ggml.h")]
+    for path in explicit:
         if not path or not os.path.isfile(path):
             continue
-        try:
-            text = open(path, "r", errors="replace").read()
-        except OSError:
-            continue
-        m = re.search(r"enum\s+ggml_type\s*\{(.*?)\n\s*\};", text, re.S)
-        if not m:
-            continue
-        table = {}
-        for line in m.group(1).splitlines():
-            line = line.strip()
-            if not line or line.startswith("//"):
-                continue                    # retired types stay in the file as comments
-            km = re.match(r"GGML_TYPE_(\w+)\s*=\s*(\d+)", line)
-            if km and km.group(1) != "COUNT":
-                table[int(km.group(2))] = km.group(1)
+        table = parse_ggml_enum(path)
         if table:
             return table, path
-    return GGML_TYPE_SNAPSHOT, None
+    best, best_path = {}, None
+    for path in ggml_h_candidates():
+        if not os.path.isfile(path):
+            continue
+        table = parse_ggml_enum(path)
+        if len(table) > len(best):
+            best, best_path = table, path
+    return (best, best_path) if best else (GGML_TYPE_SNAPSHOT, None)
 
 
 DTYPE_NAME, DTYPE_SOURCE = load_ggml_types()

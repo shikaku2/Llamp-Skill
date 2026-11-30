@@ -7,7 +7,8 @@ The index is the shareable part (plain markdown); the programs live in `bin/`, e
 
 This lane needs no runtime: the index is markdown and the entries point at programs that already
 exist. Repo: https://github.com/shikaku2/Llamp-Skill (this file, `SKILL.md`, and the optional CLI).
-Paths in entries are this box's install paths — on another machine, index yours.
+Paths in entries are one machine's install paths — on another, index yours. An IN-LANE
+entry (`bin: bin/<name>`) needs nothing: it resolves inside a clone of this repo.
 
 The CLI below is optional bookkeeping; hand-editing this file is a valid workflow. What makes it
 safe is not the CLI but the probes: an entry whose `selftest` fails must not be trusted.
@@ -29,7 +30,7 @@ one program; it did not fork into four). `add` refuses a name that already exist
 
 Tier ladder on each entry: `self-only` (used once, by me) → `measured` (its selftest passes here
 today) → `closed-form` (the rule is stated, inputs/units pinned). `selftest` is not optional decoration:
-a failing probe is reported as **STALE** and the entry must not be trusted until fixed.
+a failing probe is reported as **STALE** and the entry must not be trusted until fixed; a probe that exits 2 (`NO SAMPLE`) could not measure *this* machine - no sample, no privilege - which says nothing about the bin, so supply the sample rather than demote the entry.
 
 ---
 
@@ -51,7 +52,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ### mine-st-logs
 - what: mines (prompt -> response) SFT pairs from the SillyTavern request journals, read-only source
 - when: building or refreshing an SFT/CPT corpus from chat journals; before writing another journal parser
-- bin: /home/aaron/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/mine_st_logs.py
+- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/mine_st_logs.py
 - tier: self-only
 - notes: family: scripts/build_mix.py assembles the file this mines - the pair is the corpus pipeline, extend one before forking either
 - updated: 2026-11-30T16:23:18
@@ -60,7 +61,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ### train-cost-model
 - what: cost model for a training rerun: FLOPs, wall hours and dollars from tokens x params x steps
 - when: before starting or re-pricing a training run, to decide whether it is worth its bill
-- bin: /home/aaron/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/train_cost_model.py
+- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/train_cost_model.py
 - tier: self-only
 - updated: 2026-11-30T16:23:18
 - bin-external: true
@@ -68,7 +69,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ### cpt-lint
 - what: lints cpt.txt before it becomes a CPT corpus: every token of every row is trained, so a stray header or blank row becomes a label
 - when: any CPT corpus edit; before a CPT run reaches its first billed step
-- bin: /home/aaron/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/cpt_lint.py
+- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/cpt_lint.py
 - tier: self-only
 - updated: 2026-11-30T16:23:18
 - bin-external: true
@@ -76,7 +77,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ### pod-exec
 - what: one RunPod REST v2 POST /v2/pods/{id}/exec call with the retries the API needs on 502/503/504
 - when: driving a pod from a script, when an API-only workflow replaces SSH
-- bin: /home/aaron/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/pod_exec.py
+- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/pod_exec.py
 - tier: self-only
 - updated: 2026-11-30T16:23:18
 - bin-external: true
@@ -84,7 +85,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ### export-adapter-gguf
 - what: exports a pod-pulled PEFT adapter directory as a GGUF LoRA with pod-local paths scrubbed from metadata, then verifies with gguf-sections
 - when: any turn-this-adapter-into-a-GGUF step
-- bin: /home/aaron/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/export_adapter_gguf.sh
+- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/export_adapter_gguf.sh
 - tier: self-only
 - notes: pairs with llamp gguf-sections for the identity check; anchor is (n_tensors, payload region), never file size
 - updated: 2026-11-30T16:23:18
@@ -97,7 +98,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - env: none (stdlib only; ksm_stat is 0400 owner-read, so capture other users' once with --dump and replay with --from)
 - selftest: selftests/ksm-profit.py
 - tier: measured
-- notes: supersedes /home/aaron/ksmprofit.sh, which forced sudo (dies on a prompt) and grouped by comm, whose 15-char truncation split one browser into ~10 rows. Measured 2026-11-30 here: firefox 16 procs 386.5 MB credited, chrome 47 procs 329.9 MB, restic 1 proc 1.72 GB. light% is an UPPER bound, not the lie: opencode-pty reported 209% of its own VmRSS.
+- notes: supersedes ~/archive/ksmprofit.sh, which forced sudo (dies on a prompt) and grouped by comm, whose 15-char truncation split one browser into ~10 rows. Measured 2026-11-30 here: firefox 16 procs 386.5 MB credited, chrome 47 procs 329.9 MB, restic 1 proc 1.72 GB. light% is an UPPER bound, not the lie: opencode-pty reported 209% of its own VmRSS.
 - updated: 2026-11-30T18:11:40
 - bin-external: false
 

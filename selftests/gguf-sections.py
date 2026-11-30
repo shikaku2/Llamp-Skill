@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Selftest for the llamp `gguf-sections` (/home/aaron/.local/bin/gguf-sections).
+"""Selftest for the llamp `gguf-sections` (the lane's bin/gguf-sections).
 
 Probes the invariants that matter, not the pretty output:
 
@@ -22,15 +22,23 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
-TOOL = os.environ.get("GGUF_SECTIONS", "gguf-sections")
+# the lane's own copy when present (a clone probes its own checkout), else PATH.
+# GGUF_SECTIONS=<path> overrides.
+_LANE = str(Path(__file__).resolve().parent.parent / "bin" / "gguf-sections")
+TOOL = os.environ.get("GGUF_SECTIONS") or (_LANE if os.path.isfile(_LANE) else "gguf-sections")
 SAMPLE = os.environ.get("LLAMP_GGUF_SAMPLE", "")
 
 
 def find_sample() -> str:
     if SAMPLE and os.path.exists(SAMPLE):
         return SAMPLE
-    roots = ("/mnt/nvme/models", os.path.expanduser("~/models"))
+    # LLAMP_GGUF_ROOTS (colon-separated) REPLACES the defaults below: they are only where GGUFs
+    # tend to sit on a box that has any, and a peer's roots are their own. A miss is honest:
+    # the probe reports NO SAMPLE and exits 2, which `selftest` shows as skipped, never as passed.
+    env_roots = [r for r in os.environ.get("LLAMP_GGUF_ROOTS", "").split(":") if r]
+    roots = env_roots if env_roots else ["/mnt/nvme/models", os.path.expanduser("~/models")]
     best = None
     for root in roots:
         if not os.path.isdir(root):

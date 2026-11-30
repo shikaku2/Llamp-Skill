@@ -51,9 +51,12 @@ One `### name` section, one field per line. Keep the field names exactly:
    and `ksmprofit.py` are tracked in the lane (`~/.local/bin/gguf-sections` and `~/ksmprofit.py` are
    symlinks into it), while the five `cpt-lora-dpo-trainer/scripts/*` entries point at that repo, which
    owns their fixes.
-3. **Probe before trusting.** A `selftest` is a script that runs the bin on a real sample and fails
-   loudly. A failing probe means *do not use that llamp* until the bin or its probe is fixed — drift
-   (a moved path, a renumbered enum, a broken build) is normal, and the probe is what makes it visible.
+3. **Probe before trusting.** A `selftest` runs the bin on a real sample and reports its own exit
+   code: **0** verified; **1** FAILED, shown as `STALE` — do not use that llamp until the bin or its
+   probe is fixed, since drift (a moved path, a renumbered enum, a broken build) is normal and the
+   probe is what makes it visible; **2** COULD NOT MEASURE *HERE*, shown as `NO SAMPLE` — no sample
+   file or no privilege, a fact about the machine and not about the bin: go get the sample
+   (`LLAMP_GGUF_SAMPLE=<path>`, `LLAMP_GGUF_ROOTS=…`) instead of demoting a working tool.
    An entry with no probe has a tier that is a claim, not a measurement.
 4. **Portability first: stdlib-only, no runtime.** An llamp is markdown plus an existing program. If
    a program needs an environment, its launcher names the interpreter by absolute path
@@ -73,7 +76,9 @@ failing probe is the real safety net.
 
 - **`install`** wires a machine: appends the AGENTS.md blurb (idempotent), symlinks the skill and the
   lane into `~/.agents/`, keeps `venvs/` a real directory, and prints `CONFLICT` instead of touching
-  anything that already exists. Run `install --dry-run` first.
+  anything that already exists; `--link-bins` puts one more symlink — in `--path-dir`, default
+  `~/.local/bin` — behind each IN-LANE bin, so the commands are invocable without the lane owning a
+  copy. Run `install --dry-run` first.
 - **`seed`** bootstraps a machine that has already been used: it reads the harness session DB for every
   script the model ever wrote, ranked by derivation cost, and marks each `NEW` or `UPDATE <existing>`.
   The DB knows what was *written*, not what is *general* — so seed hands the judgement over (a triage

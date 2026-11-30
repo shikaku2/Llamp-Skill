@@ -7,9 +7,9 @@ clone resolves its own copy. ~/ksmprofit.py is a symlink into it; ~/ksmprofit.sh
 bash version (forced sudo, grouped by `comm`, one browser split into ~10 rows).
 
 Why this exists: KSM credits pages that are byte-identical to another process, so the RSS
-a benchmark reads is NOT the footprint that process actually pays for. Measured on this box
-(2026-11-29): the arc-qwen-target service read 549 MB under merging vs 2,338 MB honest with
-MemoryKSM=no. `ksm_process_profit` IS that deflation, so this tool answers the question a
+a benchmark reads is NOT the footprint that process actually pays for. Measured on a box
+running a llama.cpp-family service (2026-11-29): it read 549 MB under merging vs 2,338 MB
+honest with `MemoryKSM=no`, so merging hid ~1.8 GB of one process. `ksm_process_profit` IS that deflation, so this tool answers the question a
 memory benchmark has to ask first: *how much of this RSS number is being credited away?*
 
 Field units, measured live on firefox main (pid 216259, 2026-11-30):

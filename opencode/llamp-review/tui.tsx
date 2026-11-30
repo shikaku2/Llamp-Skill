@@ -106,7 +106,7 @@ const readQueue = (): { rows: Row[]; decl: number; gen: string; declined: { path
 }
 
 // `llamp-index selftest --json` IS the index plus its measurement, in one call:
-// {name,tier,bin,state,detail} per entry, state = OK | NO PROBE | STALE | BROKEN.
+// {name,tier,bin,state,detail} per entry, state = OK | NO SAMPLE | NO PROBE | STALE | BROKEN.
 const EMPTY_PROBES = { stamp: "", t: 0, rows: [] as any[] }
 let probes = { ...EMPTY_PROBES }
 
@@ -139,9 +139,11 @@ const probeOne = async (name: string) => {
 // Section rank inside the index: an entry that needs attention is the work, so it sits
 // above the ones that merely await a probe, which sit above the settled ones -- the same
 // pending-first rule the sections themselves use.
-const rankOf = (s: string): number => (s === "OK" ? 2 : s === "NO PROBE" ? 1 : 0)
+// NO SAMPLE (the probe could not measure here: no sample, no privilege) ranks with NO PROBE:
+// both mean "unverified", neither is a verdict that the bin is broken.
+const rankOf = (s: string): number => (s === "OK" ? 2 : s === "NO PROBE" || s === "NO SAMPLE" ? 1 : 0)
 const cmpName = (a: any, b: any): number => String(a.name).localeCompare(String(b.name))
-// The interesting half of a bin path is the end: /home/aaron/Dropbox/linuxbackup/apps/cpt-…/
+// The interesting half of a long bin path is the end: …/apps/<project>/scripts/
 // scripts/train_cost_model.py should read `…scripts/train_cost_model.py`, not its first 34 characters.
 const clipTail = (s: string, n: number): string =>
   (s.length > n ? `…${s.slice(-(n - 1))}` : s).replace(HOME, "~")
@@ -401,7 +403,7 @@ export default Plugin.define({
                   }}
                 >
                   <text fg={e.state === "OK" ? context.theme.text.base : context.theme.text.muted}>
-                    {`${e.state === "NO PROBE" ? "  " : "* "}${e.name.padEnd(20)} ${String(e.state).padEnd(9)} ${String(e.tier).padEnd(11)} ${clipTail(String(e.bin), 36)}`}
+                    {`${e.state === "NO PROBE" || e.state === "NO SAMPLE" ? "  " : "* "}${e.name.padEnd(20)} ${String(e.state).padEnd(9)} ${String(e.tier).padEnd(11)} ${clipTail(String(e.bin), 36)}`}
                   </text>
                 </box>
               ))}

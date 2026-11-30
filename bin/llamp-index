@@ -382,8 +382,14 @@ def cmd_selftest(a) -> int:
             found("STALE", e, f"selftest could not run ({type(exc).__name__})")
             bad += 1
             continue
-        if r.returncode != 0:
-            tail = " | ".join(l.strip() for l in (r.stderr + r.stdout).splitlines()[-3:])
+        tail = " | ".join(l.strip() for l in (r.stderr + r.stdout).splitlines()[-3:])
+        if r.returncode == 2:
+            # the probe's own contract: 0 verified, 1 FAILED, 2 COULD NOT VERIFY HERE (no
+            # sample, no privilege). A 2 says nothing about the bin - it says this machine
+            # cannot measure it - so it is ranked with NO PROBE, never as a drift verdict.
+            found("NO SAMPLE", e, f"not measured on this machine \u2013 {tail}")
+            bad += 1
+        elif r.returncode != 0:
             found("STALE", e, f"probe failed rc={r.returncode} \u2013 DO NOT trust this llamp: {tail}")
             bad += 1
         else:
@@ -455,13 +461,16 @@ BLURB = """
 
 ## llamp: programs that already exist
 
-Before writing ANY script, run `~/.agents/llamp/bin/llamp-index check "<task text>"` — if it
-names an llamp, use that bin (and read its `--help`) instead of re-deriving code. `gguf-sections`
-is the standing example (registered as an *external* llamp bin, never copied). After a task, `llamp-index
-review` lists scratch scripts that outlived their task; promote deliberately with `llamp-index add`/`update`,
-**preferring extension of an existing bin over a new one**, and run `llamp-index selftest` before trusting
-one (`STALE` = do not use). The lane has no runtime: it is markdown plus the programs it points at, and
-`bin/llamp-index` is optional bookkeeping. Skill: `llamp`.
+Before writing ANY script, run `llamp-index check "<task text>"` (installed at
+`~/.agents/llamp/bin/llamp-index`) - if it names an llamp, use that bin and read its `--help`
+instead of re-deriving code. After a task, `llamp-index pending refresh` sweeps scratch for scripts
+that outlived their task, and `llamp-index pending approve N` / `deny N` (or the TUI sidebar) is the
+human decision; `add`/`update` are the same gate from the keyboard, **preferring extension of an
+existing bin over a new one**. Run `llamp-index selftest` before trusting an entry: a tier without a
+passing probe is a claim, and `STALE` means do not use it. Bins live either IN the lane (`bin:
+bin/<name>`, versioned, clone-portable) or at their own home (`bin: /abs/path`, `bin-external: true`)
+- never copy one into a second place. The lane has no runtime: it is markdown plus the programs it
+points at, and `bin/llamp-index` is optional bookkeeping. Skill: `llamp`.
 """
 
 
@@ -484,7 +493,10 @@ def cmd_install(a) -> int:
              (lane / "venvs" / "README.md", repo / "venvs" / "README.md")]
     # probes are linked one file at a time: a directory link would have to be replaced
     # destructively when a machine already has its own selftests dir, and file links cost nothing
+    # Only the probes themselves: a run's __pycache__ or a stray .pyc is not part of the lane.
     for probe in sorted((repo / "selftests").glob("*")):
+        if probe.is_dir() or probe.name.startswith((".", "_")) or probe.suffix in (".pyc", ".pyo"):
+            continue
         links.append((lane / "selftests" / probe.name, probe))
 
     # venvs first: it must be a REAL directory (environments never travel), and the README link
@@ -521,15 +533,60 @@ def cmd_install(a) -> int:
         target.symlink_to(source)
         actions.append(f"LINKED   {target} -> {source}")
 
+    # IN-LANE bins (index `bin:` relative to the lane) are invocable only if the machine asks
+    # for it: --link-bins symlinks them onto PATH, named after the FILE so the command is the
+    # program, never the entry name, and never copying the source to a second place.
+    if getattr(a, "link_bins", False):
+        pathdir = Path(os.path.expanduser(a.path_dir))
+        for e in parse_index(repo / "llamp.md"):
+            raw = (e.get("bin") or "").strip()
+            if not raw or os.path.isabs(os.path.expanduser(raw)):
+                continue                       # registered in place elsewhere: not the lane's to link
+            src = (repo / raw).resolve()
+            if not src.is_file():
+                actions.append(f"MISSING  in-lane bin absent: {src}")
+                continue
+            target = pathdir / Path(raw).name
+            if target.is_symlink() and os.path.realpath(target) == os.path.realpath(src):
+                actions.append(f"ok       {target} (already linked)")
+            elif target.exists() and not a.force:
+                actions.append(f"CONFLICT {target} exists and is not this link - not touched "
+                               f"(--force to replace)")
+            elif a.dry_run:
+                actions.append(f"LINK     {target} -> {src}")
+            else:
+                pathdir.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    target.unlink()
+                target.symlink_to(src)
+                actions.append(f"LINKED   {target} -> {src}")
+        if not any("LINK" in x or "linked" in x for x in actions):
+            actions.append("note: no in-lane bins found in the index to link")
+
     if agents_md.exists():
         body = agents_md.read_text(encoding="utf-8", errors="ignore")
-        if BLURB_MARKER in body:
-            actions.append(f"ok       blurb already in {agents_md}")
-        elif a.dry_run:
-            actions.append(f"APPEND   blurb to {agents_md} ({len(BLURB)} chars)")
+        i = body.find(BLURB_MARKER)
+        if i < 0:
+            if a.dry_run:
+                actions.append(f"APPEND   blurb to {agents_md} ({len(BLURB)} chars)")
+            else:
+                agents_md.write_text(body.rstrip() + "\n" + BLURB, encoding="utf-8")
+                actions.append(f"APPENDED blurb to {agents_md}")
         else:
-            agents_md.write_text(body.rstrip() + "\n" + BLURB, encoding="utf-8")
-            actions.append(f"APPENDED blurb to {agents_md}")
+            # a lane blurb update must reach machines that already have the OLD one, and it must
+            # not silently edit a file the user may have hand-tuned: stale is REPORTED, and only
+            # --force rewrites the section (up to the next heading, so their other notes survive).
+            j = body.find("\n## ", i + len(BLURB_MARKER))
+            stop = j if j > 0 else len(body)
+            if body[i:stop].strip() == BLURB.strip():
+                actions.append(f"ok       blurb current in {agents_md}")
+            elif a.force and not a.dry_run:
+                agents_md.write_text(body[:i] + BLURB.strip() + "\n" + body[stop:],
+                                     encoding="utf-8")
+                actions.append(f"REPLACED stale blurb in {agents_md} (section swapped, rest untouched)")
+            else:
+                actions.append(f"STALE    blurb in {agents_md} is not the lane's version – "
+                               f"re-read it, or run install --force to swap that one section")
     else:
         actions.append(f"MISSING  {agents_md} \u2013 create it first, or point --agents-md elsewhere")
 
@@ -537,8 +594,9 @@ def cmd_install(a) -> int:
     print(f"\n{'(dry run: nothing written)' if a.dry_run else 'done'} \u2013 verify with: "
           f"{lane}/bin/llamp-index selftest")
     if not a.dry_run and (repo / "opencode" / "llamp-review" / "tui.tsx").is_file():
-        print("  sidebar is optional: add the plugin dir to the \"plugins\" array in "
-              "~/.config/opencode/cli.json (TUI plugins live there, not in opencode.jsonc):\n"
+        print("  sidebar is optional: if you run a harness with a plugin system, add the plugin dir "
+              "to its TUI plugin list (for OpenCode: the \"plugins\" array in "
+              "~/.config/opencode/cli.json - TUI plugins live there, not in opencode.jsonc):\n"
               f"    \"{repo / 'opencode' / 'llamp-review'}\"")
     return 0
 
@@ -1037,6 +1095,10 @@ def main() -> int:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true",
                    help="replace a target that exists and is not already this link (never silent)")
+    p.add_argument("--link-bins", action="store_true",
+                   help="also symlink each IN-LANE bin (index-relative `bin:`) onto PATH")
+    p.add_argument("--path-dir", default=os.path.expanduser("~/.local/bin"),
+                   help="where --link-bins puts those symlinks (default ~/.local/bin)")
     p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("seed")

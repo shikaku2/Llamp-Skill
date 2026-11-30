@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Selftest for the llamp `ksm-profit` (/home/aaron/ksmprofit.py).
+"""Selftest for the llamp `ksm-profit` (the lane's bin/ksmprofit.py).
 
 Why it can be probed at all: ksmprofit reads /proc/PID/ksm_stat, which is mode 0400
 owner-read, so a live run depends on who you are. `--from FILE` replays a capture instead,
@@ -32,8 +32,12 @@ import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
-TOOL = os.environ.get("KSMPROFIT", os.path.expanduser("~/ksmprofit.py"))
+# the lane's own copy, resolved next to THIS file: a clone probes its own checkout.
+# KSMPROFIT=<path> overrides (e.g. a live install path on a machine that has one).
+TOOL = os.environ.get("KSMPROFIT") or str(
+    Path(__file__).resolve().parent.parent / "bin" / "ksmprofit.py")
 
 FIXTURE = "\n".join([
     "100\tfirefox\t/usr/lib/firefox/firefox\t15586\t60510912\t879148",
