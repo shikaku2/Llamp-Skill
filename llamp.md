@@ -88,3 +88,14 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - notes: pairs with llamp gguf-sections for the identity check; anchor is (n_tensors, payload region), never file size
 - updated: 2026-11-30T16:23:18
 - bin-external: true
+
+### ksm-profit
+- what: KSM profit accountant: per-family kernel same-page-merging totals - pids deduped, merging pages, profit bytes credited away, RSS, and the light% ceiling on how much an RSS read is lying; families folded by executable directory, PATH dirs never folded
+- when: before trusting an RSS/pmap number for any memory benchmark or service-footprint read; any process with a sibling that shares its code (browsers, forked servers, one binary run many times); read together with VmRSS under MemoryKSM=no
+- bin: /home/aaron/ksmprofit.py
+- env: none (stdlib only; ksm_stat is 0400 owner-read, so capture other users' once with --dump and replay with --from)
+- selftest: /home/aaron/.agents/llamp/selftests/ksm-profit.py
+- tier: measured
+- notes: supersedes /home/aaron/ksmprofit.sh, which forced sudo (dies on a prompt) and grouped by comm, whose 15-char truncation split one browser into ~10 rows. Measured 2026-11-30 here: firefox 16 procs 386.5 MB credited, chrome 47 procs 329.9 MB, restic 1 proc 1.72 GB. light% is an UPPER bound, not the lie: opencode-pty reported 209% of its own VmRSS.
+- updated: 2026-11-30T17:51:42
+- bin-external: true
