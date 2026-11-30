@@ -41,7 +41,9 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - selftest: /home/aaron/.agents/llamp/selftests/gguf-sections.py
 - tier: measured
 - notes: total file size is NOT a correctness signal (it moves with model-card strings); the anchor is the pair (n_tensors, payload region). Bug fixes are edited in place in that file, not copied.
-- updated: 2026-11-30T00:00:00
+- updated: 2026-11-30T17:01:12
+- bin-external: true
+
 
 <!-- new entries go below this line; keep the field list exactly as above, one line per field -->
 
