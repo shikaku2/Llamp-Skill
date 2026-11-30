@@ -25,7 +25,9 @@ Rules probed (each is a bug actually hit, or a rule the protocol depends on):
  8. `install --link-bins` puts one PATH SYMLINK behind each IN-LANE (index-relative) bin and
      leaves an in-place (`bin-external`) bin alone - the commands travel without a copy travelling.
  9. A lane blurb that no longer matches the machine's copy is reported `STALE`; `--force` swaps
-     exactly that ONE section and leaves the user's other notes - and their hand-tuned facts - alone.
+     exactly that ONE section - it ends at ANY following heading, so a `###` sub-note the user
+     hangs UNDER the blurb is theirs: it neither makes the lane look stale forever nor does --force
+     delete it, which is where machine-specific facts belong.
  10. A probe exiting 2 is the state `NO SAMPLE` ("could not measure HERE"), never `STALE`: a
      missing sample or missing privilege says nothing about the bin, so it must not read as drift.
 
@@ -118,6 +120,18 @@ def install_probe(fails: list, CLI_src: str) -> None:
             fails.append("the blurb swap ate the user's other section or left the old one in place")
         if "## my own section" not in body:
             fails.append("the blurb swap removed a section that followed it")
+
+        # a `###` sub-note the user hangs UNDER the blurb is theirs: it must not make the lane
+        # look stale forever, and `--force` must not delete it
+        agents.write_text(agents.read_text().replace(
+            "## my own section", "### my box note\nmine too\n\n## my own section", 1), encoding="utf-8")
+        r = call(["--dry-run", "--link-bins"])
+        if "STALE" in r.stdout:
+            fails.append("a user's ### sub-note under the blurb reads as staleness")
+        r = call(["--force"])
+        body = agents.read_text()
+        if "mine too" not in body or "keep me" not in body:
+            fails.append("--force swallowed the user's ### sub-note")
 
         r = call(["--dry-run", "--link-bins"])
         if "STALE" in r.stdout or sum(1 for ln in r.stdout.splitlines() if "LINK" in ln):

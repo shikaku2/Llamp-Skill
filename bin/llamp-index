@@ -576,8 +576,11 @@ def cmd_install(a) -> int:
             # a lane blurb update must reach machines that already have the OLD one, and it must
             # not silently edit a file the user may have hand-tuned: stale is REPORTED, and only
             # --force rewrites the section (up to the next heading, so their other notes survive).
-            j = body.find("\n## ", i + len(BLURB_MARKER))
-            stop = j if j > 0 else len(body)
+            # the section ends at ANY following heading, `##` or `###`: a sub-note the user
+            # hangs under the blurb is THEIRS, so it stays outside the region both when comparing
+            # (their note must not make the lane look stale forever) and when replacing.
+            nxt = re.search(r"\n#{2,4} ", body[i + len(BLURB_MARKER):])
+            stop = i + len(BLURB_MARKER) + nxt.start() if nxt else len(body)
             if body[i:stop].strip() == BLURB.strip():
                 actions.append(f"ok       blurb current in {agents_md}")
             elif a.force and not a.dry_run:

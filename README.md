@@ -36,7 +36,10 @@ alone until `--force`.
 IN-LANE bin, named after the file — `gguf-sections`, `ksmprofit.py` — so the commands are invocable
 on a machine that has never seen this repo, still without the lane holding a second copy of them.
 What `install` does is symlinks plus one appended blurb: it copies nothing, rewrites no config file,
-and prints what it refuses. Verify with `llamp-index selftest`.
+and prints what it refuses. That blurb is the lane's generic wording — **your machine's own facts go
+in a section of your own**, and the blurb swap stops at the next heading of any level, so a `###`
+sub-note you hang under it is never overwritten and never makes the lane look stale. Verify with
+`llamp-index selftest`.
 
 Doing it by hand is still fine — point your harness at `SKILL.md`, keep `llamp.md` where you like.
 
