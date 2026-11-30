@@ -85,11 +85,22 @@ def score(e: dict, q_toks: set) -> float:
 
 
 def _doc_of(text: str, limit: int = 110) -> str:
-    """A program's own one-line description: the first docstring, or the first comment that is
-    not a shebang (matching `#!/usr/bin/env bash` as the doc was how `.sh` entries read wrong)."""
+    """A program's own description: the first docstring, else the first comment that is neither
+    a shebang nor banner decoration. Scripts that open with a `#====` rule read as an unreadable
+    wall of `=` otherwise, which hid what nine of the seeded candidates actually do."""
     body = "\n".join(text.splitlines()[1:]) if text.startswith("#!") else text
-    m = re.search(r'"""(.*?)"""', body, re.S) or re.search(r"^#\s*(.+)$", body, re.M)
-    return " ".join(m.group(1).split())[:limit] if m else ""
+    m = re.search(r'"""(.*?)"""', body, re.S)
+    if m:
+        return " ".join(m.group(1).split())[:limit]
+    for line in body.splitlines():
+        mm = re.match(r"^\#\s*(.+)$", line)
+        if not mm:
+            continue
+        cand = mm.group(1).strip()
+        if re.fullmatch(r"[-=*#_+ ]*", cand):        # a rule, not a sentence
+            continue
+        return " ".join(cand.split())[:limit]
+    return ""
 
 
 def _git_tracked(path: str) -> bool:
