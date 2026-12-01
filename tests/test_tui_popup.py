@@ -261,6 +261,57 @@ class TestReviewPopup(unittest.TestCase):
             self.assertEqual(data["sweepShowCount"], 0,
                              f"the sweep opened the dialog {data['sweepShowCount']}x with no click")
 
+    @unittest.skipUnless(ESBUILD and NODE, "needs esbuild and node to drive the TUI plugin")
+    def test_reverting_the_gate_reopens_the_dialog(self):
+        """Non-vacuity: prove the setup/sweep tests above actually catch the bug.
+
+        A check is *vacuously true* when it passes because the thing it guards never runs, so it
+        would still pass with the bug present. The two tests above assert 0 dialogs open; if the
+        harness silently stopped reaching probeNow/sweep, they would pass anyway. This rebuilds the
+        plugin with the gate REMOVED (redraw() ungated, back to calling review() unconditionally) and
+        asserts the OPPOSITE: the panel DOES reopen (>=1) on both setup and sweep. If it does not, the
+        other two tests are meaningless. The gate is therefore load-bearing, not decorative.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            src = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
+            lines = src.splitlines(keepends=True)
+            ungated = "".join(l for l in lines if l.strip() != "if (!open) return")
+            self.assertEqual(len(lines) - len(ungated.splitlines(keepends=True)), 1,
+                             "the gate line must appear exactly once (it moved? update the revert)")
+            bad_tsx = Path(tmp) / "ungated.tsx"
+            bad_tsx.write_text(ungated, encoding="utf-8")
+
+            home = Path(tmp) / "home"
+            lamp = home / ".agents" / "llamp"
+            (lamp / "bin").mkdir(parents=True)
+            (lamp / "bin" / "llamp-index").symlink_to(DEFAULT_CLI)
+            (lamp / "llamp.md").write_text((LANE / "llamp.md").read_text(encoding="utf-8"),
+                                          encoding="utf-8")
+            (lamp / "selftests").mkdir()
+            (lamp / "selftests" / "llamp-index.py").write_text("# stub\nprint('OK')\n", encoding="utf-8")
+            (lamp / "pending.json").write_text(json.dumps(
+                {"generated": "2026-11-30T00:00:00", "candidates": [], "declined": [],
+                 "superseded": [], "folded": {"duplicates": [], "already_indexed": [],
+                                              "pointers": []}}, indent=1), encoding="utf-8")
+
+            bundle = Path(tmp) / "plugin_ungated.mjs"
+            r = subprocess.run(
+                [ESBUILD, str(bad_tsx), "--bundle", "--platform=node", "--format=esm",
+                 f"--alias:@opencode/plugin/tui={LANE / 'tests' / '_tui_shim_tui.js'}",
+                 f"--inject:{LANE / 'tests' / '_tui_shim_jsx.js'}",
+                 "--jsx-factory=__jsx", f"--outfile={bundle}"],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, f"esbuild: {r.stderr[:400]}")
+
+            for flag, key in (("--setup-only", "setupShowCount"), ("--sweep-only", "sweepShowCount")):
+                out = subprocess.run(
+                    [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), flag],
+                    env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=60)
+                self.assertEqual(out.returncode, 0, out.stdout[-400:] + "\n" + out.stderr[-400:])
+                data = json.loads(out.stdout)
+                self.assertGreaterEqual(data[key], 1,
+                f"ungated redraw opened {data[key]} dialogs on {flag}: the other tests are vacuous")
+
     def test_the_plugin_ships_no_personal_paths(self):
         body = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
         self.assertNotIn("/home/", body, "a personal home path in a public plugin")
