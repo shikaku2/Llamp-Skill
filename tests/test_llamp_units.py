@@ -184,6 +184,97 @@ class TestIndexEdits(unittest.TestCase):
         self.assertEqual(len(li.parse_index(self.idx)), 2)
 
 
+class TestRetire(unittest.TestCase):
+    """`retire` (aliases unregister/remove/drop) is `add`'s counterpart: index-only, and a
+    tombstone so the sweep cannot silently re-register the same program. The bin FILE never
+    moves here - retired tools go to ~/archive, and a program with a canonical home is not the
+    index's to delete."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self._tmp.name)
+        self.idx = self.td / "llamp.md"
+        self.pend = self.td / "pending.json"
+        self.idx.write_text("# llamp index\n\n<!-- entries below the marker -->\n\n"
+                            "### alpha\n- what: alpha thing\n- when: when alpha needed\n"
+                            f"- bin: {self.td / 'bin' / 'alpha.py'}\n- tier: self-only\n"
+                            f"- updated: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n\n"
+                            "### beta\n- what: beta thing\n- when: when beta needed\n"
+                            f"- bin: {self.td / 'bin' / 'beta.py'}\n- tier: measured\n"
+                            f"- updated: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n", encoding="utf-8")
+        (self.td / "bin").mkdir()
+        for n in ("alpha", "beta"):
+            (self.td / "bin" / f"{n}.py").write_text(f"# {n}\nimport sys\n", encoding="utf-8")
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_retire_removes_only_its_own_section_and_keeps_the_bin_file(self):
+        r = run_cli("--index", str(self.idx), "retire", "--name", "alpha",
+                    "--pending", str(self.pend))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RETIRED alpha", r.stdout)
+        body = self.idx.read_text(encoding="utf-8")
+        self.assertNotIn("### alpha", body)
+        self.assertEqual(len(li.parse_index(self.idx)), 1)               # beta survives
+        self.assertIn("# llamp index", body)                       # header + marker untouched
+        self.assertIn("<!-- entries below the marker -->", body)
+        self.assertIn(f"- bin: {self.td / 'bin' / 'beta.py'}", body)   # beta byte-identical
+        self.assertTrue((self.td / "bin" / "alpha.py").is_file())      # INDEX-only: bin stays
+
+    def test_the_tombstone_keys_on_the_resolved_bin_path(self):
+        run_cli("--index", str(self.idx), "retire", "--name", "alpha", "--pending", str(self.pend))
+        store = json.loads(self.pend.read_text(encoding="utf-8"))
+        self.assertEqual(len(store["declined"]), 1)
+        self.assertEqual(store["declined"][0]["path"], str(self.td / "bin" / "alpha.py"))
+        self.assertIn("alpha", store["declined"][0]["reason"])
+
+    def test_the_tombstone_suppresses_the_reoffer_that_keep_searchable_allows(self):
+        # a scratch dir that is NOT the lane's own bin dir, so these are real candidates
+        scratch = self.td / "scratch"
+        scratch.mkdir()
+        for n in ("gamma", "delta"):
+            (scratch / f"{n}.py").write_text(f"# {n}\nimport sys\n", encoding="utf-8")
+        # --keep-searchable: the path is NOT declined, so a lingering file CAN be offered again
+        r1 = run_cli("--index", str(self.idx), "remove", "--name", "alpha", "--keep-searchable",
+                     "--pending", str(self.pend))
+        self.assertEqual(r1.returncode, 0)
+        run_cli("--index", str(self.idx), "pending", "refresh", "--pending", str(self.pend),
+                "--dir", str(scratch))
+        s1 = json.loads(self.pend.read_text(encoding="utf-8"))
+        self.assertEqual(s1.get("declined", []), [])       # nothing tombstoned
+        # now retire (tombstone) gamma by registering then removing it is overkill; instead point
+        # an entry at the scratch file and retire THAT, so the tombstone keys on gamma's path:
+        run_cli("--index", str(self.idx), "add", "--name", "gamma", "--what", "g", "--when", "w",
+                "--bin", str(scratch / "gamma.py"))
+        run_cli("--index", str(self.idx), "retire", "--name", "gamma", "--pending", str(self.pend))
+        run_cli("--index", str(self.idx), "pending", "refresh", "--pending", str(self.pend),
+                "--dir", str(scratch))
+        s2 = json.loads(self.pend.read_text(encoding="utf-8"))
+        paths = {d["path"] for d in s2["declined"]}
+        self.assertIn(str(scratch / "gamma.py"), paths)     # gamma tombstoned by the retire
+        cand = {c["path"] for c in s2["candidates"]}
+        self.assertNotIn(str(scratch / "gamma.py"), cand)   # and the sweep does not re-offer it
+        self.assertIn(str(scratch / "delta.py"), cand)      # an untombstoned neighbour still shows
+
+    def test_keep_searchable_removes_without_a_tombstone(self):
+        r = run_cli("--index", str(self.idx), "remove", "--name", "beta", "--keep-searchable",
+                    "--pending", str(self.pend))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REMOVED beta", r.stdout)
+        self.assertNotIn("### beta", self.idx.read_text(encoding="utf-8"))
+        self.assertFalse(self.pend.exists())           # nothing declined: re-discoverable by design
+
+    def test_retire_refuses_an_unknown_name(self):
+        r = run_cli("--index", str(self.idx), "unregister", "--name", "ghost",
+                    "--pending", str(self.pend))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no llamp named ghost", r.stdout)
+
+    def test_the_aliases_reach_the_same_handler(self):
+        for verb in ("unregister", "remove", "drop"):
+            r = run_cli("--index", str(self.idx), verb, "--name", "ghost", "--pending", str(self.pend))
+            self.assertIn("no llamp named ghost", r.stdout, verb)
+
+
 class TestRoundTrip(unittest.TestCase):
     """render -> parse loses nothing, and an appended entry leaves earlier lines byte-identical
     so two peers editing the same index merge cleanly."""

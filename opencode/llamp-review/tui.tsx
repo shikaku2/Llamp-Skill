@@ -13,7 +13,11 @@
 //   * Review has THREE sections, in the order the work happens:
 //       PENDING  first -- left-click approve, right-click deny (a permanent tombstone).
 //       LLAMPS   next -- the INSTALLED entries: probe state + tier + bin, left-click re-probes
-//       that entry. Sorted attention-first: BROKEN/STALE, then NO PROBE/NO SAMPLE, then OK.
+//       that entry, RIGHT-click RETIRES it (`llamp-index retire --name`, index-only + tombstone):
+//       the entry leaves the index, its bin file is left in place, and its resolved bin path is
+//       declined so the sweep will not silently re-register it. Sorted attention-first: BROKEN/STALE,
+//       then NO PROBE/NO SAMPLE, then OK. Right-click is the same "permanent, human-only" gesture the
+//       pending rows use, and only a human typing `add` can bring an entry back.
 //       DECLINED last -- INSTALLED ones FIRST, then plain denials: a declined path that is
 //       now a registered bin is the tombstone and the index disagreeing, and that is exactly
 //       what deserves the top of the list. Both kinds are clickable: a click PROBEs the entry
@@ -31,7 +35,8 @@
 //   * An UPDATE-verdict row REFUSES approval and prints the `update --name ... --bin ...`
 //     command to run instead: extend a bin, do not fork it.
 //   * Commands: /llamp (review) · /llamp-refresh (sweep now) · /llamp-probe (probe all now) ·
-//     /llamp-approve N · /llamp-deny N.
+//     /llamp-approve N · /llamp-deny N · /llamp-retire NAME (remove a registered entry: index-only
+//     + tombstone, the bin file itself is never touched).
 //   * Everything resolves through $HOME, so one file works on a peer's machine after
 //     `llamp-index install`.
 import fs from "node:fs"
@@ -391,6 +396,28 @@ export default Plugin.define({
       })
     }
 
+    // The index-changing counterpart of approve/deny: retire a REGISTERED entry. Index-only +
+    // tombstone, by policy - the entry leaves llamp.md, the bin FILE stays where its canonical
+    // home put it (retired tools go to ~/archive; never delete someone's program from the index),
+    // and the resolved bin path becomes a decline so the sweep cannot silently re-register it.
+    // Re-add is a human act: `llamp-index add`, or the deliberate re-register the popup names.
+    const retire = async (name: string) => {
+      if (!exists(BIN)) return
+      const out = await cli(["--index", INDEX, "retire", "--name", name])
+      const line = (out || "").trim().split("\n")[0] || `llamp-index retire --name ${name} failed`
+      const done = line.startsWith("RETIRED") || line.startsWith("REMOVED")
+      context.ui.toast.show({ title: "llamp", message: line.slice(0, 190),
+        variant: done ? "success" : "error" })
+      if (!done) return
+      // the index just moved: drop the verdict cache and re-measure so the header counts belong
+      // to the index now on screen (same as approve/deny did).
+      probes = { ...EMPTY_PROBES }
+      startSpin()
+      await probeAll(true)
+      stopSpin()
+      refreshUI()
+    }
+
     const review = async () => {
       if (!exists(BIN)) {
         context.ui.toast.show({
@@ -448,7 +475,8 @@ export default Plugin.define({
               <text fg={context.theme.text.muted}>
                 {nothing
                   ? `  nothing pending, nothing indexed, nothing declined: llamp-index seed, then /llamp-refresh`
-                  : `  pending: left-click approve · right-click deny  |  entry: left-click re-probe  |  `
+                  : `  pending: left-click approve · right-click deny  |  `
+                  + `entry: left-click re-probe · right-click retire  |  `
                   + `declined: left-click probe-or-report  |  queue generated ${q.gen || "never"}`}
               </text>
 
@@ -512,6 +540,11 @@ export default Plugin.define({
                     if (event.button === 0) {
                       lastActivity = Date.now()
                       void reprobe(String(e.name))
+                    } else if (event.button === 2) {
+                      // right-click retires: the same permanent, human-only gesture the pending
+                      // rows use for deny. Index-only; a human `add` is the only way back.
+                      lastActivity = Date.now()
+                      void retire(String(e.name))
                     }
                   }}
                   onMouseUp={(event: any) => {
@@ -672,6 +705,13 @@ export default Plugin.define({
           group: "llamp",
           slash: { name: "llamp-deny", arguments: true },
           run: (input: any) => void act("deny", Number(input)),
+        },
+        {
+          id: "llamp.retire",
+          title: "Remove a REGISTERED entry from the index (its bin stays, its path is declined)",
+          group: "llamp",
+          slash: { name: "llamp-retire", arguments: true },
+          run: (input: any) => void retire(String(input ?? "").trim()),
         },
       ],
     }))

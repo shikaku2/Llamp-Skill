@@ -93,10 +93,15 @@ walk(dialog)
 
 const flagRow = clickables.find((c) => c.text.includes("REGISTERED as"))
 const plainRow = clickables.find((c) => c.text.includes("denied 2026-11-26"))
+const entryRow = clickables.find((c) => c.text.includes("cpt-lint"))
 const before = toasts.length
 if (flagRow) flagRow.attrs.onMouseDown({ button: 0 })
 if (plainRow) plainRow.attrs.onMouseDown({ button: 0 })
-await sleep(1500) // the probe the installed row started, and its toast
+// right-click an INSTALLED entry row: index-only retire + tombstone, the same permanent
+// human-only gesture pending rows use for deny. cpt-lint is chosen so no decline row
+// races a probe of the same name.
+if (entryRow) entryRow.attrs.onMouseDown({ button: 2 })
+await sleep(3200) // the decline probes AND the retire's probeAll(true) re-measure
 
 console.log(JSON.stringify({
   dialog: dialog !== null,

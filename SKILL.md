@@ -108,8 +108,11 @@ failing probe is the real safety net.
 `opencode/llamp-review/tui.tsx` puts the lane in the TUI sidebar — `LLAMP 27 skills · 6 llamps
 (1 measured) · 3 pending` — and a click opens three sections, in the order the work happens:
 **pending** first (left-click approve, right-click deny), then the **index** itself (one line per
-entry: probe state, tier, bin; left-click re-probes that entry), then **declined** (dimmed, not
-clickable, so a "no" stays a no). It never edits `llamp.md`: each click calls `llamp-index pending
+entry: probe state, tier, bin; left-click re-probes that entry, right-click RETIRES it — `retire --name`
+is index-only + tombstone: the section leaves `llamp.md`, the bin file stays where its canonical home
+put it, and the resolved bin path is declined so the sweep cannot re-register it), then **declined**
+(dimmed, but clickable: a click probes the entry that owns the path when there is one, else reports
+whether the file survives; it never un-denies). It never edits `llamp.md`: each click calls `llamp-index pending
 approve|deny N`, the same gate you would type. It can also run probes — `llamp-index selftest
 --json` is deterministic fixtures with zero model calls, 0.22 s for six entries — which is what lets
 the sidebar say "6 llamps, **1** measured" honestly. Verdicts cache for 20 s while `llamp.md` is
@@ -125,6 +128,6 @@ Wire it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `openco
 ```
 
 Slash commands reach the same actions without a mouse: `/llamp`, `/llamp-refresh`, `/llamp-probe`,
-`/llamp-approve N`, `/llamp-deny N`.
+`/llamp-approve N`, `/llamp-deny N`, `/llamp-retire NAME`.
 
 

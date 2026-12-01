@@ -21,6 +21,7 @@ bin/llamp-index selftest [name]                          # is an llamp still tel
 bin/llamp-index review --dir /tmp/opencode ~/.cache/opencode/tmp   # post-task: promotion candidates
 bin/llamp-index add --name … --what … --when … --bin … [--selftest …] [--env …] [--tier …]
 bin/llamp-index update --name … [--what …] [--bin …] [--selftest …] [--notes …]
+bin/llamp-index retire --name … [--keep-searchable]   # = unregister/remove/drop: index-only, bin stays, path declined
 bin/llamp-index install [--dry-run] [--force]   # wire a machine: AGENTS.md blurb + skill + lane links
 bin/llamp-index seed [--db …] [--top N] [--llm '<cmd>']  # initial seeding from a session DB
 ```

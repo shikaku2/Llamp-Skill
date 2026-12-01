@@ -43,7 +43,10 @@ class TestReviewPopup(unittest.TestCase):
             for name in ("llamp-index", "gguf-sections", "ksmprofit.py"):
                 src = DEFAULT_CLI if name == "llamp-index" else LANE / "bin" / name
                 (lamp / "bin" / name).symlink_to(src)
-            (lamp / "llamp.md").symlink_to(LANE / "llamp.md")
+            # a real COPY, not a symlink: the right-click retire edits the index, and it must never
+            # touch the lane's real llamp.md
+            (lamp / "llamp.md").write_text((LANE / "llamp.md").read_text(encoding="utf-8"),
+                                           encoding="utf-8")
             (lamp / "selftests").mkdir()
             for name in ("gguf-sections.py", "ksm-profit.py"):
                 (lamp / "selftests" / name).symlink_to(LANE / "selftests" / name)
@@ -95,6 +98,10 @@ class TestReviewPopup(unittest.TestCase):
                 env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=180)
             self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
             data = json.loads(out.stdout)
+            # read the fixture's state AFTER the driver clicked: the right-click retire writes
+            # through the real CLI, so the on-disk index and tombstone are the proof it ran.
+            retired_index = (lamp / "llamp.md").read_text(encoding="utf-8")
+            retired_pend = json.loads((lamp / "pending.json").read_text(encoding="utf-8"))
 
         flat = " \n".join(data["texts"])
         clicky = data["clickables"]
@@ -132,6 +139,19 @@ class TestReviewPopup(unittest.TestCase):
         self.assertIn("llamp-index add", joined)
         self.assertTrue(any(t.startswith("gguf-sections:") for t in after),
                         f"no probe verdict toast after the click: {after}")
+
+        # 5. right-click on an INSTALLED entry row RETIRES it (index-only + tombstone). This is
+        #    add's counterpart, and the popup drives the SAME gated CLI: the fixture index loses
+        #    the entry, its bin path becomes a permanent decline, and only a human `add` brings
+        #    it back. Nothing here is allowed to touch the lane's real llamp.md - the fixture
+        #    was a copy, which is what makes this assertion meaningful.
+        self.assertIn("RETIRED cpt-lint", joined)
+        self.assertNotIn("### cpt-lint", retired_index)
+        self.assertIn("### ksm-profit", retired_index)          # only the clicked one left
+        self.assertIn("# llamp \u2014 small programs", retired_index)  # the header prose survives
+        declined_paths = {d["path"] for d in retired_pend.get("declined", [])}
+        self.assertTrue(any("cpt-lint" in p or "cpt_lint" in p for p in declined_paths),
+                        f"the retired bin was not tombstoned: {declined_paths}")
 
     def test_the_plugin_ships_no_personal_paths(self):
         body = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")

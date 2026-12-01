@@ -376,6 +376,58 @@ def cmd_update(a) -> int:
     return 0
 
 
+def cmd_retire(a) -> int:
+    """Take a REGISTERED entry back out of the index. `add`'s counterpart: the tool already says
+    "unregister or fix the path" when a probe finds a BROKEN bin, and nothing offered the first.
+
+    Index-only by policy, like every other half of the lane: the entry and the program are separate
+    things, retired tools go to ~/archive, and a bin with a canonical home must never be deleted
+    here. Removal is the DELETE; tombstoning is what makes it mean something - the sweep keys
+    re-registration on the RESOLVED bin path, so declining an entry is as permanent as declining
+    a scratch candidate. --keep-searchable drops that and leaves it re-discoverable.
+    """
+    path = Path(a.index)
+    es = parse_index(path)
+    target = next((e for e in es if e["name"] == a.name), None)
+    if target is None:
+        print(f"REFUSE: no llamp named {a.name} \u2013 nothing to remove. Add it with: "
+              f"llamp-index add --name {a.name} …")
+        return 1
+    st, resolved = _probe(target.get("bin", ""), str(path))
+    text = path.read_text(encoding="utf-8")
+    # Only its own section: the header/marker and every other entry stay byte-identical so two
+    # peers editing the same index still merge (the same MULTILINE-not-DOTALL trap as update:
+    # DOTALL would swallow every entry below the one being removed). The trailing `\n?` eats
+    # this section's own blank separator so its neighbours do not gain a gap.
+    pat = re.compile(r"(?m)^### " + re.escape(a.name) + r"[ \t]*\n"
+                     r"(?:-[ \t]+[a-z][a-z_-]*:[^\n]*\n?)*\n?")
+    if not pat.search(text):
+        print(f"REFUSE: could not locate the {a.name} section to remove (index edited by hand?)")
+        return 1
+    new = pat.sub("", text, count=1)
+    tmp = path.with_suffix(".md.tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.replace(tmp, path)
+    if a.keep_searchable:
+        print(f"REMOVED {a.name} \u2013 out of the index, left SEARCHABLE: if its bin is still "
+              f"in scratch the sweep can offer it again; the file was not touched")
+        return 0
+    # The tombstone, keyed on the path a later seed/sweep would match on. Skips a repeat so the
+    # history stays honest even if the entry is added and retired twice.
+    p = _pending_path(a)
+    store = _pending_load(p)
+    key = str(resolved)
+    if key not in {d["path"] for d in store.get("declined", [])}:
+        store.setdefault("declined", []).append(
+            {"path": key, "when": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "reason": f"retired llamp {a.name}"})
+        _pending_save(p, store)
+    print(f"RETIRED {a.name} \u2013 out of the index, its bin left in place, and {key} is now declined "
+          f"forever: the sweep will not re-register it. To re-add deliberately: "
+          f"llamp-index add --name {a.name} …")
+    return 0
+
+
 def cmd_selftest(a) -> int:
     """Run every declared probe (or one entry's, with NAME).
 
@@ -1210,6 +1262,14 @@ def main() -> int:
     for f in ("what", "when", "tier", "notes", "selftest", "env"):
         p.add_argument(f"--{f}")
     p.set_defaults(func=cmd_update)
+    p = sub.add_parser("retire", aliases=["unregister", "remove", "drop"])
+    p.add_argument("--name")
+    p.add_argument("--pending", default="", help="queue file the tombstone goes into (default "
+                   "~/.agents/llamp/pending.json)")
+    p.add_argument("--keep-searchable", action="store_true",
+                   help="remove the entry WITHOUT the tombstone, so a bin still in scratch "
+                        "can be offered by the sweep again")
+    p.set_defaults(func=cmd_retire)
     p = sub.add_parser("selftest"); p.add_argument("name", nargs="?", default="")
     p.add_argument("--json", action="store_true", help="one JSON array of {name,tier,bin,state,detail}")
     p.set_defaults(func=cmd_selftest)

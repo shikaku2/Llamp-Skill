@@ -149,12 +149,17 @@ three sections, in the order the work happens:
 | section | what a click does |
 |---|---|
 | **pending** (first) | left-click approves row N, right-click denies it — `pending approve/deny N` |
-| **llamps** (then) | one line per entry — probe state, tier, bin — and left-click re-probes that entry |
-| **declined** (last) | dimmed, not clickable, so a "no" stays a no |
+| **llamps** (then) | one line per entry — probe state, tier, bin — left-click re-probes, right-click retires it (`retire --name`: index-only, bin stays, path declined) |
+| **declined** (last) | dimmed; left-click probes the entry that owns the path, else reports whether the file survives — a click never un-denies |
 
 Approving registers the script at tier `unreviewed` — the `what` is its own doc line and the `when`
 says where it was seen, which stops the clock without pretending a human named the task family.
 Denying is permanent. Both call the same gated CLI a human would type; the plugin never edits `llamp.md`.
+Retiring a *registered* entry (`retire` = `unregister`/`remove`/`drop`) is `add`'s counterpart: it drops
+the section, leaves the bin FILE where its canonical home put it (retired tools go to `~/archive`, the
+index never deletes someone's program), and declines the resolved bin path so the sweep cannot silently
+re-register it. `--keep-searchable` skips the tombstone, so a script still sitting in scratch can be
+offered again. Re-adding is always a deliberate `add`.
 
 The plugin can run probes, and does: `llamp-index selftest --json` is deterministic subprocess
 fixtures with **zero model calls**, measured 0.55 s for this 7-entry index (two probes, one of them
