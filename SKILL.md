@@ -68,7 +68,7 @@ One `### name` section, one field per line. Keep the field names exactly:
    a program needs an environment, its launcher names the interpreter by absolute path
    (`venvs/<name>/bin/python`), the **lock** travels and the venv never does — see `venvs/README.md`.
 6. **Tiers:** `unreviewed` (swept out of scratch, a machine registered it at your click) →
-   `self-only` (used once, by me) → `measured` (its selftest passes today) →
+   `attested` (used once, by me) → `measured` (its selftest passes today) →
    `closed-form` (the rule is stated, inputs and units pinned). Widening a bin's parameters is a
    version bump; so is changing its `env:`, and both need a probe run before the entry is trusted again.
 

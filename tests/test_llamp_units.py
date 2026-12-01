@@ -139,7 +139,7 @@ class TestIndexEdits(unittest.TestCase):
         self.idx = self.td / "llamp.md"
         self.idx.write_text("# llamp index\n\n<!-- entries below the marker -->\n\n"
                             "### alpha\n- what: alpha thing\n- when: when alpha needed\n"
-                            f"- bin: {self.td / 'alpha.py'}\n- tier: self-only\n"
+                            f"- bin: {self.td / 'alpha.py'}\n- tier: attested\n"
                             f"- updated: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n", encoding="utf-8")
         (self.td / "alpha.py").write_text("# alpha\n", encoding="utf-8")
         (self.td / "beta.py").write_text("# beta\n", encoding="utf-8")
@@ -197,7 +197,7 @@ class TestRetire(unittest.TestCase):
         self.pend = self.td / "pending.json"
         self.idx.write_text("# llamp index\n\n<!-- entries below the marker -->\n\n"
                             "### alpha\n- what: alpha thing\n- when: when alpha needed\n"
-                            f"- bin: {self.td / 'bin' / 'alpha.py'}\n- tier: self-only\n"
+                            f"- bin: {self.td / 'bin' / 'alpha.py'}\n- tier: attested\n"
                             f"- updated: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n\n"
                             "### beta\n- what: beta thing\n- when: when beta needed\n"
                             f"- bin: {self.td / 'bin' / 'beta.py'}\n- tier: measured\n"
@@ -370,11 +370,11 @@ class TestRoundTrip(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "llamp.md"
             p.write_text("# i\n\n<!-- m -->\n\n### a\n- what: a\n- when: a\n"
-                         f"- bin: {td}/a\n- tier: self-only\n- updated: 2026-01-01T00:00:00\n",
+                         f"- bin: {td}/a\n- tier: attested\n- updated: 2026-01-01T00:00:00\n",
                          encoding="utf-8")
             before = p.read_text(encoding="utf-8")
             li._append_entry(p, {"name": "b", "what": "b", "when": "b", "bin": f"{td}/b",
-                                  "tier": "self-only", "updated": "2026-01-02T00:00:00"})
+                                  "tier": "attested", "updated": "2026-01-02T00:00:00"})
             after = p.read_text(encoding="utf-8")
         self.assertTrue(after.startswith(before.rstrip("\n") + "\n"), "an earlier entry was touched")
 

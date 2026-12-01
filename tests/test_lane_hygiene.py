@@ -88,7 +88,7 @@ class TestEntryFields(unittest.TestCase):
         for e in self.es:
             for f in ("what", "when", "bin", "tier", "updated"):
                 self.assertTrue((e.get(f) or "").strip(), f"{e['name']} is missing {f}")
-            self.assertIn(e["tier"], ("unreviewed", "self-only", "measured", "closed-form"),
+            self.assertIn(e["tier"], ("unreviewed", "attested", "measured", "closed-form"),
                           f"{e['name']} has an unknown tier: {e['tier']!r}")
 
     def test_every_bin_and_selftest_resolves_on_disk(self):

@@ -85,7 +85,7 @@ def pending_battery(fails: list, CLI_src: str) -> None:
             "### alpha-tool\n- what: alpha thing\n- when: when alpha is needed\n"
             f"- bin: {bins / 'alpha-tool.py'}\n- tier: measured\n- updated: {now}\n\n"
             "### beta-tool\n- what: beta thing\n- when: when beta is needed\n"
-            f"- bin: {bins / 'beta-tool.py'}\n- tier: self-only\n- updated: 2020-01-01T00:00:00\n",
+            f"- bin: {bins / 'beta-tool.py'}\n- tier: attested\n- updated: 2020-01-01T00:00:00\n",
             encoding="utf-8",
         )
 

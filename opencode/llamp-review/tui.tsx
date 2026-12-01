@@ -56,6 +56,31 @@ const SWEEP_MS = 6 * 60_000
 const PROBE_MS = 20_000 // verdicts are cheap but not free: cached while the index is unchanged
 const SPIN = ["⠉", "⠙", "⠸", "⢰", "⣀", "⣄", "⠆", "⠃"] // braille: two dots rotating, 8 stops
 
+// Display vocabulary + colour. The CLI's machine states (OK / NO PROBE / ...) stay in the JSON
+// for machines; the human surface re-labels them and lets COLOUR say "act on this" vs "fine as it
+// is". Green = verified, amber = a normal unverified state (nothing wrong), red = a real problem.
+const COL = { green: "#4fa065", amber: "#c9a13a", red: "#c85a4a" } // chosen to read on the panel's black
+// UNPROBED is exactly what it sounds like: the entry declared no probe. That is NORMAL for a
+// attested script, so it is amber (unverified), never red. NO SAMPLE is amber too, but a
+// different word: a probe EXISTS and this machine could not run it (no sample, no privilege).
+const VERDICT: Record<string, [string, string]> = {
+  "OK": ["PROBE OK", COL.green],
+  "NO PROBE": ["UNPROBED", COL.amber],
+  "STALE": ["STALE", COL.red],
+  "BROKEN": ["BROKEN", COL.red],
+  "NO SAMPLE": ["NO SAMPLE", COL.amber],
+}
+// tier colour, a claim ladder read straight off the word. `measured` / `closed-form` are claims
+// that a probe backs today -> green. `attested` ("used once, by me", the honest default) is NOT a
+// shortfall, so it sits in the calm MUTED tone, never red. `unreviewed` (an entry `approve` just
+// registered from a docstring guess, before anyone refined the `when` or added a probe) is the
+// FAINTEST rung: the only one that faintly means "still a hint, refine me."
+const tierColor = (t: string, theme: any): string =>
+  t === "measured" || t === "closed-form" ? COL.green
+  : t === "attested" ? theme.text.muted
+  : t === "unreviewed" ? theme.text.faint
+  : theme.text.base
+
 const run = promisify(execFile)
 // `selftest --json` EXITS 1 whenever an entry needs attention - that IS its purpose - and a
 // promise-wrapped execFile REJECTS on any non-zero code, so `out` comes back null and the
@@ -550,6 +575,7 @@ export default Plugin.define({
                 <box
                   key={"e" + e.name}
                   height={1}
+                  flexDirection={"row"}
                   paddingLeft={1}
                   backgroundColor="#000000"
                   onMouseDown={(event: any) => {
@@ -567,9 +593,10 @@ export default Plugin.define({
                     event.stopPropagation?.()
                   }}
                 >
-                  <text fg={e.state === "OK" ? context.theme.text.base : context.theme.text.muted}>
-                    {`${e.state === "NO PROBE" || e.state === "NO SAMPLE" ? "  " : "* "}${e.name.padEnd(20)} ${String(e.state).padEnd(9)} ${String(e.tier).padEnd(11)} ${clipTail(String(e.bin), 36)}`}
-                  </text>
+                  <text fg={context.theme.text.base}>{`  ${e.name.padEnd(20)}`}</text>
+                  <text fg={VERDICT[e.state]?.[1] ?? context.theme.text.muted}>{(VERDICT[e.state]?.[0] ?? e.state).padEnd(9)}</text>
+                  <text fg={tierColor(e.tier, context.theme)}>{String(e.tier).padEnd(11)}</text>
+                  <text fg={context.theme.text.faint}>{clipTail(String(e.bin), 36)}</text>
                 </box>
               ))}
 

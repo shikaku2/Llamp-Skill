@@ -98,7 +98,7 @@ See [`llamp.md`](llamp.md) — the fields are `what`, `when`, `bin`, `env`, `sel
 4. **Portability first:** stdlib-only programs. If an entry needs an environment, its launcher names
    the interpreter by absolute path and the lock, not the tree, is committed.
 
-Tiers: `self-only` → `measured` (probe passes today) → `closed-form` (the rule is stated, inputs
+Tiers: `attested` → `measured` (probe passes today) → `closed-form` (the rule is stated, inputs
 and units pinned).
 
 ## The exemplar: `gguf-sections`

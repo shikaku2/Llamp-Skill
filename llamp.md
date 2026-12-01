@@ -30,7 +30,7 @@ bin/llamp-index seed [--db …] [--top N] [--llm '<cmd>']  # initial seeding fro
 job is genuinely different (the GGUF byte accountant gaining `--keys`/`--tensors`/`--sha` extended
 one program; it did not fork into four). `add` refuses a name that already exists and says so.
 
-Tier ladder on each entry: `self-only` (used once, by me) → `measured` (its selftest passes here
+Tier ladder on each entry: `attested` (used once, by me) → `measured` (its selftest passes here
 today) → `closed-form` (the rule is stated, inputs/units pinned). `selftest` is not optional decoration:
 a failing probe is reported as **STALE** and the entry must not be trusted until fixed; a probe that exits 2 (`NO SAMPLE`) could not measure *this* machine - no sample, no privilege - which says nothing about the bin, so supply the sample rather than demote the entry.
 
@@ -55,7 +55,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - what: mines (prompt -> response) SFT pairs from the SillyTavern request journals, read-only source
 - when: building or refreshing an SFT/CPT corpus from chat journals; before writing another journal parser
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/mine_st_logs.py
-- tier: self-only
+- tier: attested
 - notes: family: scripts/build_mix.py assembles the file this mines - the pair is the corpus pipeline, extend one before forking either
 - updated: 2026-11-30T16:23:18
 - bin-external: true
@@ -64,7 +64,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - what: cost model for a training rerun: FLOPs, wall hours and dollars from tokens x params x steps
 - when: before starting or re-pricing a training run, to decide whether it is worth its bill
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/train_cost_model.py
-- tier: self-only
+- tier: attested
 - updated: 2026-11-30T16:23:18
 - bin-external: true
 
@@ -72,7 +72,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - what: lints cpt.txt before it becomes a CPT corpus: every token of every row is trained, so a stray header or blank row becomes a label
 - when: any CPT corpus edit; before a CPT run reaches its first billed step
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/cpt_lint.py
-- tier: self-only
+- tier: attested
 - updated: 2026-11-30T16:23:18
 - bin-external: true
 
@@ -80,7 +80,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - what: one RunPod REST v2 POST /v2/pods/{id}/exec call with the retries the API needs on 502/503/504
 - when: driving a pod from a script, when an API-only workflow replaces SSH
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/pod_exec.py
-- tier: self-only
+- tier: attested
 - updated: 2026-11-30T16:23:18
 - bin-external: true
 
@@ -88,7 +88,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - what: exports a pod-pulled PEFT adapter directory as a GGUF LoRA with pod-local paths scrubbed from metadata, then verifies with gguf-sections
 - when: any turn-this-adapter-into-a-GGUF step
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/export_adapter_gguf.sh
-- tier: self-only
+- tier: attested
 - notes: pairs with llamp gguf-sections for the identity check; anchor is (n_tensors, payload region), never file size
 - updated: 2026-11-30T16:23:18
 - bin-external: true

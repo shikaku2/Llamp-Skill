@@ -299,7 +299,7 @@ def cmd_add(a) -> int:
               f"      run it as: python3 {resolved}   (or chmod +x it; the note is why it is not a command)")
     entry = {"name": a.name, "what": a.what, "when": a.when,
              "bin": display_path(a.bin, str(resolved), str(path)),
-             "tier": a.tier or "self-only",
+             "tier": a.tier or "attested",
              "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
     inside = abs_path(resolved, str(path)).resolve().is_relative_to(bin_dir_of(str(path)))
     if not inside:
@@ -869,7 +869,7 @@ def cmd_seed(a) -> int:
             name = re.sub(r"[^a-z0-9-]", "-", Path(r["path"]).stem.lower())
             print(f"    llamp-index add --name {name} --bin {r['path']} "
                   f"--what '<FILL: what it computes>' --when '<FILL: task family>' "
-                  f"--tier self-only")
+                  f"--tier attested")
     return 0
 
 
