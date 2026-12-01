@@ -99,9 +99,10 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - env: none (stdlib only; ksm_stat is 0400 owner-read, so capture other users' once with --dump and replay with --from)
 - selftest: selftests/ksm-profit.py
 - tier: measured
-- notes: supersedes ~/archive/ksmprofit.sh, which forced sudo (dies on a prompt) and grouped by comm, whose 15-char truncation split one browser into ~10 rows. Measured 2026-11-30 here: firefox 16 procs 386.5 MB credited, chrome 47 procs 329.9 MB, restic 1 proc 1.72 GB. light% is an UPPER bound, not the lie: opencode-pty reported 209% of its own VmRSS.
-- updated: 2026-11-30T18:11:40
+- notes: supersedes ~/archive/ksmprofit.sh, which forced sudo (dies on a prompt) and grouped by comm, whose 15-char truncation split one browser into ~10 rows. Measured 2026-11-30 here: firefox 16 procs 386.5 MB credited, chrome 47 procs 329.9 MB, restic 1 proc 1.72 GB. light% is an UPPER bound, not the lie: opencode-pty reported 209% of its own VmRSS. To run ONE command, or a script and its whole child tree, with merging off: `systemd-run --user -p MemoryKSM=no <command>` - a transient SERVICE unit; read it back with `systemctl --user show <unit> -p MemoryKSM`, which prints `MemoryKSM=no` (measured 2026-11-30, systemd 262 here). The `--scope` variant (`systemd-run --user --scope -p MemoryKSM=no …`) FAILS on this build: 'Unknown assignment: MemoryKSM=no' - the property is service-only, so the service form is the one that works, and its RSS then follows the same honest-reading rules as a MemoryKSM=no service (measured on the arc trio: 549 MB under merging vs 2,338 MB honest).
+- updated: 2026-11-30T20:30:36
 - bin-external: false
+
 
 ### unittest-parallel
 - what: runs Python test modules in parallel worker processes: about 2x faster than serial on suites of more than one module

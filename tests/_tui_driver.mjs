@@ -1,0 +1,108 @@
+// Drives the llamp review plugin headless: loads the bundled plugin, calls the /llamp
+// command's run(), and prints the dialog tree plus the toasts its click handlers produced,
+// as JSON, for `tests/test_tui_popup.py` to assert on.
+//
+// argv: [node, this file, <plugin bundle>]   and HOME must point at the fixture lane
+// (the plugin resolves everything through os.homedir(), which is the same trick `install`
+// uses, so no path is hardcoded here).
+import { pathToFileURL } from "node:url"
+import { setTimeout as sleep } from "node:timers/promises"
+
+const mod = await import(pathToFileURL(process.argv[2]).href)
+const cfg = mod.default
+
+const cmds = []
+const toasts = []
+let dialog = null
+
+const context = {
+  theme: { text: { base: "base", muted: "muted", faint: "faint" } },
+  storage: {
+    memory: (_k, o) => {
+      const d = { ...o.initial }
+      return [() => d, (f) => f(d)]
+    },
+  },
+  keymap: {
+    layer: (fn) => {
+      cmds.push(fn())
+      return () => {}
+    },
+  },
+  data: { on: () => () => {} },
+  ui: {
+    slot: () => {},
+    toast: { show: (o) => { toasts.push(o.message) } },
+    dialog: {
+      show: (open) => { dialog = open() },
+      clear: () => {},
+      set: () => {},
+    },
+  },
+}
+
+cfg.setup(context)
+
+const review = cmds.flatMap((c) => (c && c.commands) || []).find((c) => c.id === "llamp.review")
+if (!review) {
+  console.log(JSON.stringify({ error: "no llamp.review command registered" }))
+  process.exit(1)
+}
+review.run()
+
+// the popup opens after a probe pass (~1.4 s), which `run()` fires and forgets
+let waited = 0
+while (dialog === null && waited < 40_000) {
+  await sleep(250)
+  waited += 250
+}
+
+const texts = []
+const clickables = []
+const walk = (n) => {
+  if (typeof n === "string") {
+    texts.push(n)
+    return
+  }
+  if (Array.isArray(n)) {
+    n.forEach(walk)
+    return
+  }
+  if (n && typeof n === "object") {
+    const attrs = n.attrs || {}
+    const kids = n.children || []
+    if (typeof attrs.onMouseDown === "function") {
+      // a clickable row's label lives in DESCENDANT <text> nodes, not in its direct children
+      const below = []
+      const collect = (x) => {
+        if (typeof x === "string") below.push(x)
+        else if (Array.isArray(x)) x.forEach(collect)
+        else if (x && typeof x === "object") Object.values(x).forEach((v) => {
+          if (v && typeof v !== "function") collect(v)
+        })
+      }
+      kids.forEach(collect)
+      clickables.push({ attrs, text: below.join(" ") })
+    }
+    Object.values(n).forEach((v) => {
+      if (v && typeof v === "object") walk(v)
+    })
+  }
+}
+walk(dialog)
+
+const flagRow = clickables.find((c) => c.text.includes("REGISTERED as"))
+const plainRow = clickables.find((c) => c.text.includes("denied 2026-11-26"))
+const before = toasts.length
+if (flagRow) flagRow.attrs.onMouseDown({ button: 0 })
+if (plainRow) plainRow.attrs.onMouseDown({ button: 0 })
+await sleep(1500) // the probe the installed row started, and its toast
+
+console.log(JSON.stringify({
+  dialog: dialog !== null,
+  waitedMs: waited,
+  texts,
+  clickables: clickables.map((c) => c.text.slice(0, 140)),
+  toastsAfterClicks: toasts.slice(before),
+}, null, 1))
+process.exit(0)

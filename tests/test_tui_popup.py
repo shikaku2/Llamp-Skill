@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Layout test for the review popup: it drives the real TUI plugin and reads what rendered.
+
+A human surface with click handlers has to be tested AS a surface: esbuild bundles
+`opencode/llamp-review/tui.tsx` with a stub for `@opencode/plugin/tui` and an injected JSX
+factory, `tests/_tui_driver.mjs` calls the `/llamp` command's run() against a fixture HOME, and
+the dialog tree plus the toasts come back as JSON. The plugin resolves every path through
+`os.homedir()`, so pointing HOME at a throwaway lane is the same lever `install` uses.
+
+The fixture is chosen so the ORDERING assertion means something: four declines, two of which
+became REGISTERED bins after the decline (the tombstone and the index disagree), one deleted,
+one on disk and unregistered. An empty queue must still open the popup: reading the installed
+index and the denial history, and probing from there, is what that state is for.
+
+The fixture's probe for the bookkeeping CLI is a STUB: the real one IS this suite, and letting
+it run inside a plugin test would recurse (bundle -> driver -> selftest -> suite -> bundle).
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests._battery import DEFAULT_CLI
+
+LANE = Path(DEFAULT_CLI).resolve().parent.parent
+ESBUILD = shutil.which("esbuild")
+NODE = shutil.which("node")
+
+
+class TestReviewPopup(unittest.TestCase):
+    """Empty queue still opens the popup; declines show installed-then-denied; both probe."""
+
+    @unittest.skipUnless(ESBUILD and NODE, "needs esbuild and node to drive the TUI plugin")
+
+    def test_empty_queue_still_renders_and_declines_are_ordered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            lamp = home / ".agents" / "llamp"
+            (lamp / "bin").mkdir(parents=True)
+            for name in ("llamp-index", "gguf-sections", "ksmprofit.py"):
+                src = DEFAULT_CLI if name == "llamp-index" else LANE / "bin" / name
+                (lamp / "bin" / name).symlink_to(src)
+            (lamp / "llamp.md").symlink_to(LANE / "llamp.md")
+            (lamp / "selftests").mkdir()
+            for name in ("gguf-sections.py", "ksm-profit.py"):
+                (lamp / "selftests" / name).symlink_to(LANE / "selftests" / name)
+            (lamp / "selftests" / "llamp-index.py").write_text(
+                "# fixture stub: the real probe IS this suite\n"
+                "print('OK: fixture probe')\n", encoding="utf-8")
+            (lamp / "selftests" / "unittest-parallel.py").symlink_to(
+                LANE / "selftests" / "unittest-parallel.py")
+            (lamp / "venvs").mkdir()
+            (lamp / "venvs" / "README.md").symlink_to(LANE / "venvs" / "README.md")
+
+            # an install-shaped PATH under the fixture HOME, linking THROUGH the fixture lane's
+            # own bin dir: realpath then lands on the SAME file as the entry's bin, which is
+            # exactly what makes these two declines read as "registered later"
+            (home / ".local" / "bin").mkdir(parents=True)
+            (home / ".local" / "bin" / "ksmprofit.py").symlink_to(lamp / "bin" / "ksmprofit.py")
+            (home / ".local" / "bin" / "gguf-sections").symlink_to(lamp / "bin" / "gguf-sections")
+
+            still = lamp / "still_there.py"
+            still.write_text("# declined, still on disk\nimport sys\n", encoding="utf-8")
+            (lamp / "pending.json").write_text(json.dumps({
+                "generated": "2026-11-30T00:00:00",
+                "candidates": [],
+                "declined": [
+                    {"path": str(home / ".local/bin/ksmprofit.py"),
+                     "when": "2026-11-29T10:00:00"},
+                    {"path": str(home / ".local/bin/gguf-sections"),
+                     "when": "2026-11-28T09:00:00"},
+                    {"path": str(lamp / "gone_before.py"), "when": "2026-11-27T08:00:00"},
+                    {"path": str(still), "when": "2026-11-26T07:00:00"},
+                ],
+                "superseded": [],
+                "folded": {"duplicates": [], "already_indexed": [], "pointers": []},
+            }, indent=1), encoding="utf-8")
+
+            bundle = Path(tmp) / "plugin.mjs"
+            r = subprocess.run(
+                [ESBUILD, str(LANE / "opencode" / "llamp-review" / "tui.tsx"),
+                 "--bundle", "--platform=node", "--format=esm",
+                 f"--alias:@opencode/plugin/tui={LANE / 'tests' / '_tui_shim_tui.js'}",
+                 f"--inject:{LANE / 'tests' / '_tui_shim_jsx.js'}",
+                 "--jsx-factory=__jsx", f"--outfile={bundle}"],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, f"esbuild: {r.stderr[:400]}")
+            self.assertTrue(bundle.is_file(), "no bundle written")
+
+            out = subprocess.run(
+                [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle)],
+                env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=180)
+            self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
+            data = json.loads(out.stdout)
+
+        flat = " \n".join(data["texts"])
+        clicky = data["clickables"]
+        after = data["toastsAfterClicks"]
+
+        # 1. an EMPTY queue opens the popup anyway, and says what is worth looking at
+        self.assertTrue(data["dialog"], "no dialog was shown for an empty queue")
+        self.assertIn("pending (0)", flat)
+        self.assertIn("the index and the declines below are still the view", flat)
+
+        # 2. installed entries come before the denial history
+        self.assertIn("llamps (", flat)
+        self.assertLess(flat.index("llamps ("), flat.index("declined ("),
+                        "the installed index must precede the archive")
+
+        # 3. inside the declines: INSTALLED first, then plain denials, oldest first
+        self.assertIn("declined (4: 2 installed since, then 2 denied)", flat)
+        flags = [i for i, c in enumerate(clicky) if "REGISTERED as" in c]
+        plain = [i for i, c in enumerate(clicky) if "denied 2026-11-2" in c and "REGISTERED" not in c]
+        self.assertEqual(len(flags), 2, f"expected two installed-since rows: {clicky}")
+        self.assertTrue(plain, f"the plain denials are missing: {clicky}")
+        self.assertLess(max(flags), min(plain),
+                        f"installed-since declines must sit above the settled ones: {clicky}")
+        self.assertIn("gone from disk", " ".join(clicky))
+        self.assertIn("~/.agents/llamp", " ".join(clicky), "paths should render with ~, not $HOME")
+
+        # 4. probing works FROM that popup: a click on an installed-since decline runs the probe
+        #    of the entry that owns it; a click on a settled decline reports and names the
+        #    deliberate re-register. Neither one un-denies.
+        joined = " | ".join(after)
+        # the driver clicks the OLDEST installed-since decline first (gguf-sections, denied
+        # 2026-11-28), so the probe it fires is that entry's, and the verdict toast names it.
+        self.assertIn("registered as gguf-sections", joined)
+        self.assertIn("stays declined forever", joined)
+        self.assertIn("llamp-index add", joined)
+        self.assertTrue(any(t.startswith("gguf-sections:") for t in after),
+                        f"no probe verdict toast after the click: {after}")
+
+    def test_the_plugin_ships_no_personal_paths(self):
+        body = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
+        self.assertNotIn("/home/", body, "a personal home path in a public plugin")
+
+
+if __name__ == "__main__":
+    unittest.main()

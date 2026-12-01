@@ -12,13 +12,21 @@
 //     UP opens the review. Braille swirl = a sweep or a probe run in flight.
 //   * Review has THREE sections, in the order the work happens:
 //       PENDING  first -- left-click approve, right-click deny (a permanent tombstone).
-//       LLAMPS   next -- one line per entry: probe state + tier + bin. Left-click re-probes that
-//       entry. Sorted attention-first: BROKEN/STALE, then NO PROBE, then OK.
-//       DECLINED last -- dimmed, not clickable, so a "no" stays a no.
+//       LLAMPS   next -- the INSTALLED entries: probe state + tier + bin, left-click re-probes
+//       that entry. Sorted attention-first: BROKEN/STALE, then NO PROBE/NO SAMPLE, then OK.
+//       DECLINED last -- INSTALLED ones FIRST, then plain denials: a declined path that is
+//       now a registered bin is the tombstone and the index disagreeing, and that is exactly
+//       what deserves the top of the list. Both kinds are clickable: a click PROBEs the entry
+//       that owns the path when there is one, otherwise it reports whether the file is still
+//       on disk and names the deliberate `llamp-index add` that would re-register it. A click
+//       never un-denies: only a human typing `add` can undo a decline.
+//     The popup opens even with an EMPTY queue: reading the installed index and the denial
+//     history, and probing from there, is the point of that state.
 //   * Probes are run by `llamp-index selftest --json`: deterministic subprocess fixtures,
-//     ZERO model calls, measured 0.22 s for the whole index. That is what turns "6 llamps"
-//     into "6 llamps, 1 measured": the tier is a claim until its probe passes today.
-//     Cached for 20 s while llamp.md is unchanged, re-run after any approve, so the numbers
+//     ZERO model calls, measured 1.4 s for the whole index today (the CLI's probe IS its
+//     37-test unit suite), so the sidebar can honestly say "8 llamps, 3 measured"
+//     and to re-run after any approve: the numbers you are looking at belong to the index
+//     you are looking at.
 //     you are looking at belong to the index you are looking at.
 //   * An UPDATE-verdict row REFUSES approval and prints the `update --name ... --bin ...`
 //     command to run instead: extend a bin, do not fork it.
@@ -44,6 +52,21 @@ const PROBE_MS = 20_000 // verdicts are cheap but not free: cached while the ind
 const SPIN = ["⠉", "⠙", "⠸", "⢰", "⣀", "⣄", "⠆", "⠃"] // braille: two dots rotating, 8 stops
 
 const run = promisify(execFile)
+// `selftest --json` EXITS 1 whenever an entry needs attention - that IS its purpose - and a
+// promise-wrapped execFile REJECTS on any non-zero code, so `out` comes back null and the
+// sidebar renders an EMPTY index. Its stdout is still the FULL verdict list, so swallow the
+// exit code and read the output: otherwise one BROKEN external bin makes the popup say "0
+// llamps", the reverse of attention-first. Measured: a lane whose external bins live under
+// a home that is not this one shows zero rows unless the code is ignored.
+const cli = async (args: string[]): Promise<string> => {
+  try {
+    const out = await run(BIN, args)
+    return out.stdout
+  } catch (err) {
+    const anyErr = err as { stdout?: string } | undefined
+    return typeof anyErr?.stdout === "string" ? anyErr.stdout : ""
+  }
+}
 
 const statOf = (p: string): string => {
   try {
@@ -120,19 +143,19 @@ const probeAll = async (force: boolean) => {
   const stamp = statOf(INDEX)
   if (stamp === "" || !exists(BIN)) return probes
   if (!force && probes.stamp === stamp && Date.now() - probes.t < PROBE_MS) return probes
-  const out = await run(BIN, ["--index", INDEX, "selftest", "--json"]).catch(() => null)
-  if (!out) return probes // keep the last verdicts rather than showing an empty index
+  const out = await cli(["--index", INDEX, "selftest", "--json"])
+  if (!out.trim()) return probes // keep the last verdicts rather than showing an empty index
   try {
-    probes = { stamp, t: Date.now(), rows: JSON.parse(out.stdout) }
+    probes = { stamp, t: Date.now(), rows: JSON.parse(out) }
   } catch {}
   return probes
 }
 // One entry, fresh: the per-row click, and the only way a tier legitimately rises.
 const probeOne = async (name: string) => {
-  const out = await run(BIN, ["--index", INDEX, "selftest", name, "--json"]).catch(() => null)
-  if (!out) return null
+  const out = await cli(["--index", INDEX, "selftest", name, "--json"])
+  if (!out.trim()) return null
   try {
-    const r = JSON.parse(out.stdout)[0]
+    const r = JSON.parse(out)[0]
     if (r) {
       probes = { ...probes, t: Date.now(), rows: probes.rows.map((e: any) => (e.name === r.name ? r : e)) }
     }
@@ -149,6 +172,50 @@ const probeOne = async (name: string) => {
 // both mean "unverified", neither is a verdict that the bin is broken.
 const rankOf = (s: string): number => (s === "OK" ? 2 : s === "NO PROBE" || s === "NO SAMPLE" ? 1 : 0)
 const cmpName = (a: any, b: any): number => String(a.name).localeCompare(String(b.name))
+// Which entry, if any, OWNS a path? The declined list needs this: a script can be declined and
+// LATER registered by hand, and then the tombstone and the index disagree - which is exactly what
+// belongs at the TOP of that list. Comparison is after realpath, and `bin`/`selftest` values are
+// expanded the way the CLI expands them, so `~`, absolute and index-relative forms all match.
+const indexEntries = (): { name: string; bin: string; selftest: string }[] => {
+  try {
+    const body = fs.readFileSync(INDEX, "utf8")
+    const out: { name: string; bin: string; selftest: string }[] = []
+    for (const sec of body.split("\n### ").slice(1)) {
+      const grab = (k: string): string => {
+        const m = sec.match(new RegExp("^- " + k + ":[ \t]*(.*)$", "m"))
+        return (m ? m[1].trim() : "").replace(/^"|"$/g, "")
+      }
+      const name = (sec.match(/^(\S+)/) ?? ["", ""])[1]
+      if (name) out.push({ name, bin: grab("bin"), selftest: grab("selftest") })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+const expandPath = (v: string): string => {
+  if (!v) return ""
+  const home = v.startsWith("~") ? v.replace(/^~(?=\/|$)/, HOME) : v
+  return home.startsWith("/") ? home : `${LAMP}/${home}`   // index-relative: the lane owns it
+}
+const entryForPath = (target: string): string => {
+  const real = (q: string): string => {
+    try {
+      return fs.realpathSync(q)
+    } catch {
+      return ""
+    }
+  }
+  const want = real(target)
+  if (!want) return ""
+  for (const e of indexEntries()) {
+    for (const v of [e.bin, e.selftest]) {
+      if (!v) continue
+      if (real(expandPath(v)) === want) return e.name
+    }
+  }
+  return ""
+}
 // The interesting half of a long bin path is the end: …/apps/<project>/scripts/
 // scripts/train_cost_model.py should read `…scripts/train_cost_model.py`, not its first 34 characters.
 const clipTail = (s: string, n: number): string =>
@@ -282,6 +349,34 @@ export default Plugin.define({
       refreshUI()
     }
 
+    // A click in the DECLINED section. It can never un-deny - declines are tombstones by policy
+    // - so the most it does is (a) run the probe of the entry that owns the path, when one exists,
+    // which is how a tier legitimately rises, or (b) report whether the file is still on disk and
+    // name the deliberate `llamp-index add` that would re-register it.
+    const declineNote = (path: string) => {
+      const name = entryForPath(path)
+      if (name) {
+        context.ui.toast.show({ title: "llamp",
+          message: `${clipTail(path, 54)} is declined AND registered as ${name} - probing that entry`,
+          variant: "warning" })
+        void reprobe(name)
+        return
+      }
+      const st = statOf(path)
+      const stem = path.replace(/^.*\//, "").replace(/\.(py|sh)$/, "").toLowerCase()
+      if (!st) {
+        context.ui.toast.show({ title: "llamp",
+          message: `${clipTail(path, 54)}: gone from disk - the tombstone is all that remembers it`,
+          variant: "warning" })
+        return
+      }
+      context.ui.toast.show({ title: "llamp",
+        message: `${clipTail(path, 54)} (${st.split(":")[0]} B, still on disk) stays declined forever - `
+               + `re-register deliberately: llamp-index add --name ${stem} --what "..." `
+               + `--when "..." --bin ${path}`,
+        variant: "warning" })
+    }
+
     const reprobe = async (name: string) => {
       const r = await probeOne(name)
       if (!r) {
@@ -309,16 +404,27 @@ export default Plugin.define({
       startSpin()
       await probeAll(false)
       stopSpin()
-      if (q.rows.length === 0 && probes.rows.length === 0) {
-        context.ui.toast.show({ title: "llamp", message: `nothing pending, no entries — seed a machine with llamp-index seed` })
-        return
-      }
+      // No early return: with an empty queue this IS the useful view - the installed entries,
+      // the denial history, and the place from which probing is triggered. The only state worth
+      // a toast is a lane with nothing anywhere, and even that shows the dialog.
+      const nothing = q.rows.length === 0 && probes.rows.length === 0 && q.declined.length === 0
+      // A decline is not always settled: the path may have become a registered bin SINCE the
+      // click that declined it. Split them, and list the contradiction FIRST - same rule the
+      // rest of the dialog uses, work before archive - then the plain denials, oldest first.
+      const declines = q.declined.map((d) => ({ path: d.path, when: d.when,
+                                                entry: entryForPath(d.path),
+                                                here: statOf(d.path) !== "" }))
+      const dInstalled = declines.filter((d) => d.entry)
+                                 .sort((a, b) => cmpName({ name: a.entry } as any, { name: b.entry } as any))
+      const dPlain = declines.filter((d) => !d.entry)
+                             .sort((a, b) => String(a.when).localeCompare(String(b.when)))
       if (!reopening) reopenLeft = 1
       explicitClose = false
       reopening = false
       const es = probes.rows.slice().sort((a: any, b: any) => rankOf(a.state) - rankOf(b.state) || cmpName(a, b))
       const measured = es.filter((e: any) => e.state === "OK").length
-      const head = `llamp  ${es.length} entries (${measured} measured) · ${q.rows.length} pending · ${q.decl} declined`
+      const head = `llamp  ${es.length} entries (${measured} measured) · ${q.rows.length} pending · `
+                 + `${q.decl} declined`
       context.ui.dialog.show(
         () => {
           // Esc closes only while this dialog's component is alive: the layer
@@ -340,7 +446,10 @@ export default Plugin.define({
             <box width="100%" height="100%" paddingLeft={1} paddingRight={1} backgroundColor="#000000">
               <text fg={context.theme.text.base}>{head}</text>
               <text fg={context.theme.text.muted}>
-                {`  pending: left-click approve · right-click deny  |  entry: left-click re-probe  |  queue generated ${q.gen || "never"}`}
+                {nothing
+                  ? `  nothing pending, nothing indexed, nothing declined: llamp-index seed, then /llamp-refresh`
+                  : `  pending: left-click approve · right-click deny  |  entry: left-click re-probe  |  `
+                  + `declined: left-click probe-or-report  |  queue generated ${q.gen || "never"}`}
               </text>
 
               {/* ---- pending first: this is the work ---- */}
@@ -350,7 +459,8 @@ export default Plugin.define({
                 </text>
               ) : (
                 <text fg={context.theme.text.muted} selectable={false}>
-                  {`— pending (0) — queue empty, sweep runs on idle`}
+                  {`— pending (0) — queue empty (the sweep runs on idle): the index and the `
+                   + `declines below are still the view`}
                 </text>
               )}
               {q.rows.map((r) => (
@@ -414,16 +524,54 @@ export default Plugin.define({
                 </box>
               ))}
 
-              {/* ---- a "no" stays a no: dimmed, not clickable ---- */}
-              {q.declined.length > 0 ? (
+              {/* ---- declines, INSTALLED first: a tombstone that points at a registered bin
+                   is two parts of the lane disagreeing, so it outranks the settled history.
+                   Clickable - probe-or-report - but a click can never un-deny. ---- */}
+              {declines.length > 0 ? (
                 <text fg={context.theme.text.base} selectable={false}>
-                  {`— declined (${q.declined.length}) —`}
+                  {`— declined (${declines.length}: ${dInstalled.length} installed since, then `
+                   + `${dPlain.length} denied) —`}
                 </text>
               ) : null}
-              {q.declined.map((d) => (
-                <text fg={context.theme.text.faint} selectable={false}>
-                  {`   ${d.path}  ${d.when}`}
-                </text>
+              {dInstalled.map((d) => (
+                <box
+                  height={1}
+                  paddingLeft={1}
+                  backgroundColor="#000000"
+                  onMouseDown={(event: any) => {
+                    if (event.button === 0) {
+                      lastActivity = Date.now()
+                      void declineNote(d.path)
+                    }
+                  }}
+                  onMouseUp={(event: any) => {
+                    event.stopPropagation?.()
+                  }}
+                >
+                  <text fg={context.theme.text.base}>
+                    {`  ⚑ ${clipTail(d.path, 52)}  denied ${d.when} · REGISTERED as ${d.entry}`}
+                  </text>
+                </box>
+              ))}
+              {dPlain.map((d) => (
+                <box
+                  height={1}
+                  paddingLeft={1}
+                  backgroundColor="#000000"
+                  onMouseDown={(event: any) => {
+                    if (event.button === 0) {
+                      lastActivity = Date.now()
+                      void declineNote(d.path)
+                    }
+                  }}
+                  onMouseUp={(event: any) => {
+                    event.stopPropagation?.()
+                  }}
+                >
+                  <text fg={context.theme.text.faint}>
+                    {`    ${clipTail(d.path, 52)}  denied ${d.when}${d.here ? "" : "  (gone from disk)"}`}
+                  </text>
+                </box>
               ))}
 
               <box
