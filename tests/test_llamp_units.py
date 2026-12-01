@@ -275,6 +275,80 @@ class TestRetire(unittest.TestCase):
             self.assertIn("no llamp named ghost", r.stdout, verb)
 
 
+class TestProbeRunsAbsolute(unittest.TestCase):
+    """An index-relative `selftest:` must be RUN by ABSOLUTE path. The popup invokes the CLI from
+    the session's cwd, not the lane dir; a relative probe path there cannot be opened by python3,
+    it exits 2, and the runner maps that to NO SAMPLE — so clicking "probe all" silently changes
+    nothing (measured: gguf-sections and ksm-profit read NO SAMPLE from a foreign cwd until the
+    probe subprocess got the absolute path)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.other = self.td / "elsewhere"
+        self.other.mkdir()
+        (self.td / "selftests").mkdir()
+        (self.td / "selftests" / "probe.py").write_text("print('ok')\n", encoding="utf-8")
+        (self.td / "prog.py").write_text("# p\n", encoding="utf-8")
+        self.idx = self.td / "llamp.md"
+        self.idx.write_text("# i\n\n<!-- m -->\n\n### p\n- what: w\n- when: e\n"
+                            f"- bin: {self.td / 'prog.py'}\n- selftest: selftests/probe.py\n"
+                            "- tier: measured\n- updated: 2026-01-01T00:00:00\n", encoding="utf-8")
+
+    def test_probe_runs_from_an_unrelated_cwd(self):
+        # cwd = a dir with NO selftests/ in it: the old code would look for selftests/probe.py
+        # HERE and fail to open it. The fix resolves against the index.
+        r = run_cli("--index", str(self.idx), "selftest", "p", "--json", cwd=self.other)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = json.loads(r.stdout)
+        self.assertEqual(rows[0]["state"], "OK",
+                        f"probe did not run from a foreign cwd: {rows[0]}")
+
+    def test_the_index_still_stores_the_relative_form(self):
+        # the fix is ONLY about the subprocess; the index must stay clone-portable (relative),
+        # never bake in this machine's absolute path.
+        r = run_cli("--index", str(self.idx), "update", "--name", "p", "--selftest",
+                    "selftests/probe.py")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        section = self.idx.read_text(encoding="utf-8").split("### p")[1]
+        self.assertIn("- selftest: selftests/probe.py", section)
+        self.assertTrue(any(l.startswith("- selftest:") and str(self.td) not in l
+                            for l in section.splitlines()),
+                        "the selftest line must stay relative (no baked-in machine path)")
+
+
+class TestInstallMirrorsBins(unittest.TestCase):
+    """`install` must symlink EVERY in-lane bin program into the lane, not just llamp-index.
+    An IN-LANE entry (`bin: bin/<name>`) resolves under `<lane>/bin/`; a peer who only gets
+    llamp-index would see every other in-lane llamp render BROKEN."""
+
+    def test_install_links_every_in_lane_bin_program(self):
+        with tempfile.TemporaryDirectory() as td:
+            lane = Path(td) / "lane"
+            sk = Path(td) / "sk"
+            ag = Path(td) / "AGENTS.md"
+            ag.write_text("# my notes\n", encoding="utf-8")
+            r = run_cli("install", "--lane", str(lane), "--skills", str(sk),
+                        "--agents-md", str(ag))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            repo_bin = Path(DEFAULT_CLI).resolve().parent
+            seen = 0
+            for f in sorted(repo_bin.iterdir()):
+                if f.is_dir() or f.name.endswith((".pyc", ".pyo")):
+                    continue
+                link = lane / "bin" / f.name
+                self.assertTrue(link.is_symlink(), f"not linked: {link}")
+                self.assertEqual(link.resolve(), f.resolve(), str(f))
+                seen += 1
+            self.assertGreaterEqual(seen, 2, "expected more than one in-lane bin to link")
+            # the bookkeeping CLI AND the actual llamp programs are all present in the lane bin dir
+            names = {p.name for p in (lane / "bin").iterdir()}
+            self.assertIn("llamp-index", names)
+            self.assertIn("gguf-sections", names)
+            self.assertIn("## llamp:", ag.read_text(encoding="utf-8"))
+
+
 class TestRoundTrip(unittest.TestCase):
     """render -> parse loses nothing, and an appended entry leaves earlier lines byte-identical
     so two peers editing the same index merge cleanly."""

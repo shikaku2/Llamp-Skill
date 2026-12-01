@@ -459,9 +459,15 @@ def cmd_selftest(a) -> int:
             found("BROKEN", e, f"selftest {pst} ({pres})")
             bad += 1
             continue
+        # _probe echoes an index-relative selftest back RELATIVE, which is the portable form the
+        # INDEX stores. But the probe SUBPROCESS must run the ABSOLUTE file: the popup invokes the
+        # CLI from the session's cwd, not the lane dir, so a relative `selftests/x.py` would resolve
+        # against THAT cwd and python3 cannot open it - it exits 2, which the runner maps to NO SAMPLE,
+        # so re-probing silently does nothing. Resolve absolute ONLY for the run.
+        runp = str(abs_path(probe, a.index))
         try:
-            argv = [pres] if os.access(pres, os.X_OK) else (
-                [sys.executable, pres] if pres.endswith(".py") else ["/bin/sh", pres])
+            argv = [runp] if os.access(runp, os.X_OK) else (
+                [sys.executable, runp] if runp.endswith(".py") else ["/bin/sh", runp])
             r = subprocess.run(argv, capture_output=True, text=True, timeout=180)
         except Exception as exc:
             found("STALE", e, f"selftest could not run ({type(exc).__name__})")
@@ -574,15 +580,18 @@ def cmd_install(a) -> int:
 
     links = [(skills / "llamp" / "SKILL.md", repo / "SKILL.md"),
              (lane / "llamp.md", repo / "llamp.md"),
-             (lane / "bin" / "llamp-index", repo / "bin" / "llamp-index"),
              (lane / "venvs" / "README.md", repo / "venvs" / "README.md")]
-    # probes AND unit tests are linked one file at a time: a directory link would have to be
-    # replaced destructively on a machine that already has its own selftests/ or tests/ dir, and
-    # file links cost nothing. Only the lane's own files: a run's __pycache__ or a stray .pyc
-    # is not part of the lane. The package marker (tests/__init__.py) and the shared harness
-    # (tests/_battery.py) ARE part of it: without them a parallel test runner cannot keep the
-    # package-qualified imports working, which is exactly the recipe the lane indexes.
-    for sub in ("selftests", "tests"):
+    # the lane's OWN files are linked one at a time (a directory link would clobber a machine's
+    # pre-existing dir, and file links cost nothing): its PROGRAMS (`bin/`, including the bookkeeping
+    # CLI `bin/llamp-index`), its probes (`selftests/`), and its unit tests (`tests/`). Linking the
+    # whole bin/ is what makes an IN-LANE entry (`bin: bin/<name>`) resolve in the installed lane:
+    # the popup and `selftest` resolve an index-relative bin under `<lane>/bin/`, so a peer who only
+    # gets `bin/llamp-index` would otherwise see every other in-lane llamp render BROKEN (measured:
+    # gguf-sections and ksm-profit read BROKEN until bin/ is mirrored). A run's __pycache__ or a stray
+    # .pyc is not part of the lane. The package marker (tests/__init__.py) and the shared harness
+    # (tests/_battery.py) ARE: without them a parallel runner cannot keep package-qualified imports
+    # working, which is exactly the recipe the lane indexes.
+    for sub in ("bin", "selftests", "tests"):
         d = repo / sub
         if not d.is_dir():
             continue
