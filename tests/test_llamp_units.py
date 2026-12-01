@@ -455,7 +455,9 @@ class TestCrossHarnessSeed(unittest.TestCase):
     def test_bad_candidate_denies_secrets_and_vendored_trees(self):
         for bad in ("/Users/u/.codex/auth.json", "/x/.credentials/tool.py",
                     "/ext/node_modules/pkg/bad.py", "/a/Crashpad/y.py",
-                    "/c/vm_bundles/rootfs.py", "/d/cookies/token.py"):
+                    "/c/vm_bundles/rootfs.py", "/d/cookies/token.py",
+                    "/usr/lib/python3.11/multiprocessing/connection.py",
+                    "/opt/app/venv/lib/site-packages/pkg/helper.py"):
             self.assertTrue(li._bad_candidate(bad), bad)
         self.assertFalse(li._bad_candidate("/Users/u/work/helper.py"))
         self.assertFalse(li._bad_candidate("./scratch.py"))
@@ -470,8 +472,14 @@ class TestCrossHarnessSeed(unittest.TestCase):
                 # a real file-creating tool call (arguments as a dict), and the string-args form
                 {"type": "function_call", "arguments": {"path": "/tmp/real/real_script.py"}},
                 {"type": "function_call", "arguments": json.dumps({"path": "/tmp/real/other_script.sh"})},
-                # a shell heredoc write recovered from command text
-                {"type": "event_msg", "info": "ran: cat > /tmp/real/heredoc.py <<'EOF' ... EOF"},
+                # a shell heredoc write inside the command INPUT of a function_call
+                {"type": "function_call", "arguments": {"cmd": "cat > /tmp/real/heredoc.py <<'EOF' ... EOF"}},
+                # an apply_patch whose body names the file it wrote
+                {"type": "function_call", "name": "apply_patch",
+                 "arguments": "*** Update File: /tmp/real/patched.py\n@@\n-a\n+b"},
+                # FALSE POSITIVE we are fixing: a stdlib .py path inside a TRACEBACK in a tool RESULT
+                {"type": "function_call_output",
+                 "output": 'Traceback (most recent call):\n  File "/usr/lib/python3.11/multiprocessing/connection.py", line 464'},
                 # denied: credentials, vendored tree
                 {"type": "function_call", "arguments": {"path": "/Users/u/node_modules/pkg/bad.py"}},
                 {"type": "function_call", "arguments": {"path": "/Users/u/.credentials/tool.py"}},
@@ -485,8 +493,14 @@ class TestCrossHarnessSeed(unittest.TestCase):
         self.assertIn("/tmp/real/real_script.py", rows)
         self.assertIn("/tmp/real/other_script.sh", rows)
         self.assertIn("/tmp/real/heredoc.py", rows)
+        self.assertIn("/tmp/real/patched.py", rows)  # apply_patch Add/Update is a real write signal
+        self.assertEqual(rows["/tmp/real/patched.py"]["edits"], 1)
         self.assertNotIn("/Users/u/node_modules/pkg/bad.py", rows)
         self.assertNotIn("/Users/u/.credentials/tool.py", rows)
+        # the traceback-in-output stdlib path must NOT become a candidate
+        self.assertNotIn("/usr/lib/python3.11/multiprocessing/connection.py", rows)
+        self.assertFalse(any(p.split("/")[-1] == "connection.py" for p in rows),
+                         "a stdlib path from a tool OUTPUT leaked as a candidate")
         for p in rows:  # no garbage path survived: no colon, no backslash, no newline
             self.assertNotIn(":", p)
             self.assertNotIn("\\", p)

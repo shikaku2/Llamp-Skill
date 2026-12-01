@@ -805,8 +805,9 @@ def _db_candidates(db: Path, since_ms: int, top: int) -> list:
 # Cookies, tokens, .pem, the 1.7 GB extensions tree, 10 GB VM images, Crashpad, browser state).
 CODEX_PROBES = ("~/.codex",)
 CLAUDE_PROBES = ("~/.claude", "~/.config/Claude")  # ~/.claude = CLI transcripts; ~/.config/Claude = desktop app
-BADSEG_RE = re.compile(r"/(extensions|node_modules|Crashpad|vm_bundles|cache|Cache|blob_storage|IndexedDB|Session Storage|ipc)/")
+BADSEG_RE = re.compile(r"/(extensions|node_modules|Crashpad|vm_bundles|cache|Cache|blob_storage|IndexedDB|Session Storage|ipc|usr|site-packages|dist-packages)/")
 SECRET_RE = re.compile(r"(?i)(auth|credential|secret|token|cookie|apikey|api_key|access_key|\.pem$|\.key$|/\.env)")
+PATCH_FILE_RE = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$", re.M)
 
 
 def _bad_candidate(path: str) -> bool:
@@ -885,9 +886,12 @@ def _jsonl_records(root: Path, sub: str):
 
 
 def _codex_candidates() -> list:
-    """Scripts a Codex session wrote. Codex rollout JSONL keeps sparse tool-call records; the
-    file-creating signal is a function_call whose arguments name a .py/.sh file, plus any shell
-    heredoc write. .py/.sh only; the denylist drops credentials and vendored trees."""
+    """Scripts a Codex session wrote. Two real write signals: a function_call whose arguments name
+    a .py/.sh file (or whose shell command heredocs one in), and an apply_patch whose body carries
+    '*** Add/Update File: <path>'. Only the tool's INPUT is scanned: a .py path inside a traceback in
+    a function_call_output (e.g. /usr/lib/python3.11/multiprocessing/connection.py) is NOT a write and
+    the heredoc regex would misread it. .py/.sh only; the denylist drops credentials, vendored trees,
+    and system/stdlib paths."""
     root = next((Path(os.path.expanduser(p)) for p in CODEX_PROBES if Path(os.path.expanduser(p)).is_dir()), None)
     if root is None:
         return []
@@ -899,17 +903,24 @@ def _codex_candidates() -> list:
         e["edits" if kind == "edit" else "writes"] += 1
     for r in _jsonl_records(root, "sessions"):
         pl = r.get("payload") or {}
-        if pl.get("type") == "function_call":
-            a_ = pl.get("arguments")
-            if isinstance(a_, str):
-                try:
-                    a_ = json.loads(a_)
-                except Exception:
-                    a_ = {}
-            if isinstance(a_, dict):
-                tgt = str(a_.get("path") or a_.get("file_path") or a_.get("filename") or "")
-                bump(tgt, "write")
-        for v in _iter_strings(pl):
+        if pl.get("type") != "function_call":
+            continue  # command INPUT only: never a traceback in a function_call_output
+        a_ = pl.get("arguments")
+        if isinstance(a_, str):
+            try:
+                a_ = json.loads(a_)
+            except Exception:
+                a_ = a_  # an apply_patch body or raw shell command stays as text
+        texts = []
+        if isinstance(a_, dict):
+            bump(str(a_.get("path") or a_.get("file_path") or a_.get("filename") or ""), "write")
+            texts = list(_iter_strings(a_))
+        elif isinstance(a_, str):
+            texts = [a_]
+        for v in texts:
+            for m in PATCH_FILE_RE.finditer(v):  # *** Add/Update File: <path>
+                if m.group(1) != "Delete":
+                    bump(m.group(2), "edit" if m.group(1) == "Update" else "write")
             for rx in (WRITE_RE, TEE_RE):
                 for m in rx.finditer(v):
                     bump(f"{m.group(1)}.{m.group(2)}", "write")
