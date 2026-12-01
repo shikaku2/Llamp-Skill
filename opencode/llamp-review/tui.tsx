@@ -471,8 +471,8 @@ export default Plugin.define({
           }))
           return (
             <box width="100%" height="100%" paddingLeft={1} paddingRight={1} backgroundColor="#000000">
-              <text fg={context.theme.text.base}>{head}</text>
-              <text fg={context.theme.text.muted}>
+              <text fg={context.theme.text.base} flexShrink={0}>{head}</text>
+              <text fg={context.theme.text.muted} flexShrink={0}>
                 {nothing
                   ? `  nothing pending, nothing indexed, nothing declined: llamp-index seed, then /llamp-refresh`
                   : `  pending: left-click approve · right-click deny  |  `
@@ -480,6 +480,10 @@ export default Plugin.define({
                   + `declined: left-click probe-or-report  |  queue generated ${q.gen || "never"}`}
               </text>
 
+              {/* the lists scroll; the header and the buttons below do not, so a long index
+                   never pushes the buttons off-screen (measured: 9 pending + 9 llamps + 1
+                   decline overflowed the dialog and the footer buttons vanished). */}
+              <scrollbox style={{ flexGrow: 1, flexBasis: 0, minHeight: 0 }}>
               {/* ---- pending first: this is the work ---- */}
               {q.rows.length > 0 ? (
                 <text fg={context.theme.text.base} selectable={false}>
@@ -493,6 +497,7 @@ export default Plugin.define({
               )}
               {q.rows.map((r) => (
                 <box
+                  key={"p" + r.i}
                   height={r.overlap ? 3 : 2}
                   paddingLeft={1}
                   backgroundColor="#000000"
@@ -533,6 +538,7 @@ export default Plugin.define({
               </text>
               {es.map((e: any) => (
                 <box
+                  key={"e" + e.name}
                   height={1}
                   paddingLeft={1}
                   backgroundColor="#000000"
@@ -568,6 +574,7 @@ export default Plugin.define({
               ) : null}
               {dInstalled.map((d) => (
                 <box
+                  key={"di" + d.path}
                   height={1}
                   paddingLeft={1}
                   backgroundColor="#000000"
@@ -588,6 +595,7 @@ export default Plugin.define({
               ))}
               {dPlain.map((d) => (
                 <box
+                  key={"dp" + d.path}
                   height={1}
                   paddingLeft={1}
                   backgroundColor="#000000"
@@ -607,8 +615,10 @@ export default Plugin.define({
                 </box>
               ))}
 
+              </scrollbox>
               <box
                 paddingLeft={1}
+                flexShrink={0}
                 onMouseDown={(event: any) => {
                   if (event.button === 0) {
                     explicitClose = true // a deliberate close must never re-open
@@ -622,6 +632,7 @@ export default Plugin.define({
               </box>
               <box
                 paddingLeft={1}
+                flexShrink={0}
                 onMouseDown={(event: any) => {
                   if (event.button === 0) {
                     lastActivity = Date.now()
@@ -635,6 +646,7 @@ export default Plugin.define({
               </box>
               <box
                 paddingLeft={1}
+                flexShrink={0}
                 onMouseDown={(event: any) => {
                   if (event.button === 0) {
                     lastActivity = Date.now()
