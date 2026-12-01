@@ -83,7 +83,8 @@ type Row = {
   size: number
   mtime: string
 }
-const readQueue = (): { rows: Row[]; decl: number; gen: string; declined: { path: string; when: string }[] } => {
+const readQueue = (): { rows: Row[]; decl: number; gen: string; fold: number;
+  declined: { path: string; when: string }[] } => {
   try {
     const q = JSON.parse(fs.readFileSync(PENDING, "utf8"))
     return {
@@ -98,10 +99,15 @@ const readQueue = (): { rows: Row[]; decl: number; gen: string; declined: { path
       })),
       decl: (q.declined ?? []).length,
       gen: q.generated ?? "",
+      // what the sweep refused to count twice: symlinks, byte-identical copies of the same
+      // script, and copies of a registered bin / selftest / the lane's own source. Reported,
+      // never offered: they are noise about a checkout, not work for a human to click.
+      fold: ((q.folded?.duplicates?.length ?? 0) + (q.folded?.already_indexed?.length ?? 0)
+             + (q.folded?.pointers?.length ?? 0)) || 0,
       declined: (q.declined ?? []).map((d: any) => ({ path: d.path, when: d.when ?? "" })),
     }
   } catch {
-    return { rows: [], decl: 0, gen: "", declined: [] }
+    return { rows: [], decl: 0, gen: "", fold: 0, declined: [] }
   }
 }
 
@@ -340,7 +346,7 @@ export default Plugin.define({
               {/* ---- pending first: this is the work ---- */}
               {q.rows.length > 0 ? (
                 <text fg={context.theme.text.base} selectable={false}>
-                  {`— pending (${q.rows.length}) —`}
+                  {`— pending (${q.rows.length})${q.fold ? ` · ${q.fold} copy/pointer fold(s) not worth a click` : ""} —`}
                 </text>
               ) : (
                 <text fg={context.theme.text.muted} selectable={false}>

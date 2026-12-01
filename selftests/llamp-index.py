@@ -20,6 +20,11 @@ Rules probed (each is a bug actually hit, or a rule the protocol depends on):
   4. Row numbers stay CONTIGUOUS after filtering, because the sidebar addresses rows by number.
   5. An unrelated scratch script is still offered as NEW (supersede must not over-eat).
   6. Approving a row whose file has vanished REFUSES - a ghost entry is worse than none.
+ 11. A SYMLINK in scratch is not a candidate (measured: a tree of links into a checkout made ONE
+     file look like several), and identical BYTES are ONE row - newest revision kept - so a
+     `cp -r` of a repo cannot fill the queue.
+ 12. Bytes identical to a registered entry's `bin` or `selftest` are ALREADY INDEXED: not offered,
+     so a copy of a program the index already owns cannot masquerade as NEW or even UPDATE.
  7. `install` links the lane's files but NEVER build junk (`__pycache__`, `*.pyc`, directories):
      a probe dir is globbed file-by-file, and a stray link there is a lie about the lane.
  8. `install --link-bins` puts one PATH SYMLINK behind each IN-LANE (index-relative) bin and
@@ -203,7 +208,9 @@ def main() -> int:
 
         def scratch_file(name: str, mtime: float) -> Path:
             p = scratch / name
-            p.write_text("# a scratch script\nimport sys\nprint(sys.argv)\n", encoding="utf-8")
+            # content differs per file ON PURPOSE: identical bytes are the same program, and the
+            # sweep is now supposed to fold them (asserted separately below).
+            p.write_text(f"# a scratch script: {name}\nimport sys\nprint(sys.argv)\n", encoding="utf-8")
             os.utime(p, (mtime, mtime))
             return p
 
@@ -260,6 +267,49 @@ def main() -> int:
         if any(m and m.group(2) in ("NEW", "UPDATE") and m.group(3) == str(unrelated) for m in rows4):
             fails.append("DENY tombstone did not hold across a refresh")
 
+        # ---- duplicates: pointers, copies, and a clone of something the index owns
+        twin = scratch / "twin_one.py"
+        twin.write_text("# a scratch script: twin\nimport sys\nprint('twin')\n", encoding="utf-8")
+        twin2 = scratch / "twin_two.py"
+        twin2.write_text(twin.read_text(encoding="utf-8"), encoding="utf-8")
+        nowt = time.time()
+        os.utime(twin, (nowt - 200, nowt - 200))       # older copy of the same bytes
+        os.utime(twin2, (nowt, nowt))                  # the newer revision: the row to offer
+        ptr = scratch / "points_at_twin.py"
+        ptr.symlink_to(twin)                            # a link, not a program
+        keeper = scratch_file("keeper_probe.py", nowt)
+        clone = scratch / "alpha_clone.py"
+        # the lane's OWN source, unregistered anywhere in the index: a scratch clone of it is
+        # noise about a checkout, not a discovery. td/bin is the conventional code dir of an index
+        # that lives at td/llamp.md, so this file is lane-owned without being an entry.
+        (td / "bin").mkdir()
+        (td / "bin" / "lane_tool.py").write_text("# the lane's own tool\n", encoding="utf-8")
+        (scratch / "lane_tool.py").write_text("# the lane's own tool\n", encoding="utf-8")
+        clone.write_text((bins / "alpha-tool.py").read_text(encoding="utf-8"), encoding="utf-8")
+        r6 = refresh()
+        rows6 = [m for m in (row_re.match(ln) for ln in r6.stdout.splitlines()) if m]
+        listed6 = {m.group(3) for m in rows6}
+        nums6 = [int(m.group(1)) for m in rows6]
+        if ptr in listed6:
+            fails.append("a symlink in scratch was offered as a candidate")
+        if str(twin) in listed6:
+            fails.append("the OLDER of two byte-identical files is the row offered "
+                         "(the newest revision should win)")
+        if str(twin2) not in listed6:
+            fails.append(f"newer twin missing from the queue: {sorted(listed6)}")
+        if str(clone) in listed6:
+            fails.append("a byte-identical copy of a REGISTERED bin was offered")
+        if str(scratch / "lane_tool.py") in listed6:
+            fails.append("a copy of the lane's own source was offered: noise about a checkout")
+        # `unrelated` was DENIED earlier on purpose (tombstone), so over-eating is checked with a
+        # fresh, distinct script that must still be on the list.
+        if str(keeper) not in listed6:
+            fails.append("dedupe over-eat: a fresh, distinct script vanished from the queue")
+        if nums6 != list(range(1, len(nums6) + 1)):
+            fails.append(f"row numbers not contiguous after folding: {nums6}")
+        if "symlink" not in r6.stdout or "duplicate" not in r6.stdout.lower():
+            fails.append(f"the fold is silent in the summary: {r6.stdout.splitlines()[0][:140]!r}")
+
         ghost = scratch / "gone_tool.py"
         ghost.write_text("# vanished\n", encoding="utf-8")
         refresh()
@@ -280,7 +330,9 @@ def main() -> int:
     print("OK: older namesake draft superseded, newer fork UPDATE (approve refuses), deny holds "
           "across refresh, row numbers contiguous, ghost approve refused; install skips __pycache__, "
           "--link-bins links in-lane bins only, --force swaps just the blurb section, rerun is a no-op; "
-          "probe rc=1 -> STALE and rc=2 -> NO SAMPLE are distinct states, both exit 1")
+          "probe rc=1 -> STALE and rc=2 -> NO SAMPLE are distinct states, both exit 1; "
+          "symlinks are not candidates, identical bytes fold to the newest revision, and a copy "
+          "of a registered file, or of the lane's own source, is already indexed")
     return 0
 
 

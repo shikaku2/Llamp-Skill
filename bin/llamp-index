@@ -221,12 +221,19 @@ def cmd_review(a) -> int:
     es = parse_index(Path(a.index))
     roots = [Path(os.path.expanduser(d)) for d in a.dirs]
     missing = [str(r) for r in roots if not r.is_dir()]
-    cands = scan_scratch(roots, es, [])
+    cands, fold = scan_scratch(roots, es, [], a.index)
     sup = [c for c in cands if c["verdict"] == "SUPERSEDED"]
     cands = [c for c in cands if c["verdict"] != "SUPERSEDED"]
     for c in sup:
         print(f"SUPERSD {c['path']}  - already registered as {c['overlap']}, which was added after this"
               f" draft was last touched: the index has the current version, this is the earlier one")
+    for d, keep in fold["duplicates"]:
+        print(f"DUPLICATE {d}  - same bytes as {keep}: one candidate, offered once")
+    for q, name in fold["indexed"]:
+        print(f"INDEXED   {q}  - byte-identical to a registered file of {name}: the index owns it")
+    if fold["links"]:
+        print(f"POINTER   {len(fold['links'])} symlink(s) skipped (a link is a pointer, the file it"
+              f" points at is judged once on its own path): {', '.join(fold['links'][:3])}")
     for c in cands:
         print(f"{c['verdict']:6s} {c['path']}  ({c['size']} B, {c['mtime']})")
         print(f"      {c['doc'] or '(no docstring/leading comment)'}")
@@ -872,44 +879,108 @@ def entry_epoch(e: dict) -> float:
     return 0.0
 
 
-def scan_scratch(roots: list, es: list, declined: list) -> list:
+def scan_scratch(roots: list, es: list, declined: list, index_file: str = ""):
     """One sweep of the scratch dirs: scripts that outlived their task.
 
     Declines and already-indexed bins are filtered INSIDE the scan, not by its callers, so
     `review` and `pending refresh` cannot drift into offering different things, and a refused
     script cannot reappear in the queue on the next sweep (the tombstone rule, same as every
     other gate in this stack).
+
+    Returns (candidates, fold) where `fold` reports what the sweep refused to count twice.
+    Two identities the PATH alone cannot see, both learned from a queue that filled with
+    copies of one lane (measured: 12 rows, all of them clones and symlink trees of the lane's
+    own files):
+
+      * A SYMLINK is not a program. `rglob` yields it and `is_file()` follows it, so a tree of
+        links into a checkout presents ONE file as many candidates. Links are skipped; the real
+        file is judged once, on its own path.
+      * CONTENT is the identity that survives copying. `cp -r`, a worktree, or a PATH symlink
+        leaves N paths for one script. Every hit is hashed: identical bytes yield ONE row (the
+        NEWEST revision wins, so an edited copy is the one offered), and bytes identical to a
+        registered entry's `bin` or `selftest` are ALREADY INDEXED, never offered.
     """
-    known = {str(Path(os.path.expanduser(e.get("bin", "")))) for e in es}
+    known, reg_hash = set(), {}
+    for e in es:
+        for key in ("bin", "selftest"):
+            raw = (e.get(key) or "").strip()
+            if not raw or raw == "-":
+                continue
+            known.add(os.path.expanduser(raw))
+            known.add(str(abs_path(raw, index_file)))
+            for cand in (abs_path(raw, index_file), Path(os.path.expanduser(raw))):
+                try:
+                    data = cand.read_bytes()
+                except OSError:
+                    continue
+                if data:
+                    reg_hash.setdefault(hashlib.sha256(data).hexdigest(), e.get("name", ""))
+                    break
+    # The lane's OWN source counts the same way: a scratch tree that contains a clone of the
+    # repo offers `bin/llamp-index` and `selftests/*` as candidates forever, which is noise about
+    # a checkout, not a discovery. Only the conventional code dirs of the index's own directory
+    # are hashed - `bin`, `selftests`, `opencode` - so an index that merely happens to live
+    # above some scratch stays untouched.
+    if index_file:
+        home = Path(index_file).resolve().parent
+        for sub in ("bin", "selftests", "opencode"):
+            d = home / sub
+            if not d.is_dir():
+                continue
+            for f in sorted(d.rglob("*")):
+                if f.is_symlink() or not f.is_file() or f.suffix not in (".py", ".sh", ""):
+                    continue
+                if any(part in ("__pycache__", ".git", "venvs", "node_modules")
+                       for part in f.relative_to(d).parts):
+                    continue
+                try:
+                    data = f.read_bytes()
+                except OSError:
+                    continue
+                if data:
+                    reg_hash.setdefault(hashlib.sha256(data).hexdigest(),
+                                        f"the lane's own {f.relative_to(home)}")
     dead = {d["path"] for d in declined} | known
-    out = []
+    links, indexed, dupes = [], [], []
+    by_digest = {}                      # content hash -> the candidate kept for those bytes
     for root in roots:
         if not root.is_dir():
             continue
-        for p in sorted(root.rglob("*")):
+        for q in sorted(root.rglob("*")):
             try:
-                if not p.is_file() or p.suffix not in (".py", ".sh") or p.stat().st_size > 400_000:
+                if q.is_symlink():
+                    links.append(str(q))
                     continue
-                head = p.read_text(encoding="utf-8", errors="ignore")[:4000]
+                if not q.is_file() or q.suffix not in (".py", ".sh") or q.stat().st_size > 400_000:
+                    continue
+                data = q.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
             except OSError:
                 continue
-            if str(p) in known or p.stem == "__pycache__":
+            if digest in reg_hash:      # the index already owns these exact bytes
+                indexed.append((str(q), reg_hash[digest]))
+                continue
+            try:
+                head = data[:4000].decode("utf-8", "ignore")
+            except Exception:
+                continue
+            if str(q) in dead or q.stem == "__pycache__":
                 continue
             doc = _doc_of(head)
-            c_toks = set(toks(p.stem)) | set(toks(doc))
+            c_toks = set(toks(q.stem)) | set(toks(doc))
             # key= only: comparing (score, entry) tuples directly raises TypeError when two
             # entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
             best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
-            mtime = p.stat().st_mtime
+            mtime = q.stat().st_mtime
             # A namesake match runs on the NAME, not the doc wording: `ksmprofit_v3.sh`
             # says nothing that token-matches `ksm-profit`, yet it is obviously the same
             # program - and whether it is an earlier draft (drop) or a later fork (extend)
             # is decided by which one was registered later.
-            a = norm_name(p.stem)
+            a_name = norm_name(q.stem)
             namesake = None
             for e in es:
                 b = norm_name(e.get("name", ""))
-                if b and (b in a or a in b):
+                if b and (b in a_name or a_name in b):
                     namesake = e
                     break
             if namesake is not None:
@@ -919,14 +990,25 @@ def scan_scratch(roots: list, es: list, declined: list) -> list:
                 ent = best[1] if best[0] >= 3.0 else None
                 verdict = "UPDATE" if best[0] >= 3.0 else "NEW"
                 sc = best[0]
-            out.append({"path": str(p), "stem": p.stem, "size": p.stat().st_size,
-                        "mtime": time.strftime("%Y-%m-%d", time.localtime(mtime)),
-                        "doc": doc, "verdict": verdict,
-                        "overlap": (ent["name"] if ent else
-                                    (best[1]["name"] if best[0] >= 2.0 else "")),
-                        "score": round(sc, 1)})
+            cand = {"path": str(q), "stem": q.stem, "size": len(data),
+                    "mtime": time.strftime("%Y-%m-%d", time.localtime(mtime)), "doc": doc,
+                    "verdict": verdict,
+                    "overlap": (ent["name"] if ent else
+                                (best[1]["name"] if best[0] >= 2.0 else "")),
+                    "score": round(sc, 1), "_mt": mtime}
+            prev = by_digest.get(digest)
+            if prev is None:
+                by_digest[digest] = cand
+            else:   # same bytes under another name: keep the newer, report the other as folded
+                keep, drop = ((cand, prev) if cand["_mt"] > prev["_mt"] else (prev, cand))
+                dupes.append((drop["path"], keep["path"]))
+                by_digest[digest] = keep
+    out = []
+    for c in by_digest.values():
+        c.pop("_mt", None)
+        out.append(c)
     out.sort(key=lambda c: -c["size"])
-    return [c for c in out if c["path"] not in dead]
+    return out, {"links": links, "indexed": indexed, "duplicates": dupes}
 
 
 # --------------------------------------------------------------------------- pending
@@ -984,7 +1066,7 @@ def cmd_pending(a) -> int:
 
     if op == "refresh":
         roots = [Path(os.path.expanduser(d)) for d in a.dirs]
-        cands = scan_scratch(roots, es, store.get("declined", []))
+        cands, fold = scan_scratch(roots, es, store.get("declined", []), a.index)
         sup = [c for c in cands if c["verdict"] == "SUPERSEDED"]
         # number AFTER filtering: rows are addressed by number in the sidebar, so a filtered-
         # out draft must not leave a hole where the only row on screen is labelled "2".
@@ -995,10 +1077,19 @@ def cmd_pending(a) -> int:
         store["superseded"] = [{"path": c["path"], "as": c["overlap"]} for c in sup]
         store["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         _pending_save(p, store)
-        extra = (f", {len(store['superseded'])} superseded by an existing entry"
-                 if store.get("superseded") else "")
+        store["folded"] = {"duplicates": fold["duplicates"], "already_indexed": fold["indexed"],
+                          "pointers": fold["links"]}
+        bits = []
+        if store.get("superseded"):
+            bits.append(f"{len(store['superseded'])} superseded by an existing entry")
+        if fold["duplicates"]:
+            bits.append(f"{len(fold['duplicates'])} duplicate copy(ies) folded into one row")
+        if fold["indexed"]:
+            bits.append(f"{len(fold['indexed'])} byte-identical to a file the index already owns")
+        if fold["links"]:
+            bits.append(f"{len(fold['links'])} symlink(s) skipped (a pointer is not a program)")
         print(f"{len(cands)} pending \u2013 {len(store.get('declined', []))} declined are skipped "
-              f"for good{extra}")
+              f"for good" + (f"; {', '.join(bits)}" if bits else ""))
         _pending_print(store)
         return 0
 

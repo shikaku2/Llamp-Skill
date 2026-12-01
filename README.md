@@ -165,7 +165,7 @@ Two states mean "unverified", and the UI refuses to dress either one up as a mea
 could not measure *here* — no sample file, no privilege — which says nothing about the bin). Sorted
 attention-first: `BROKEN`/`STALE`, then `NO SAMPLE`/`NO PROBE`, then `OK`.
 
-Two rules that only matter once you use this for a week, both regression-tested in
+Four rules that only matter once you use this for a week, all regression-tested in
 `selftests/llamp-index.py`:
 
 - **A mid-task draft is not a candidate.** The sweep never runs while a turn is in flight, and a
@@ -174,6 +174,12 @@ Two rules that only matter once you use this for a week, both regression-tested 
   (Measured: the bash draft of `ksmprofit.sh` surfaced as a suggestion minutes before `ksm-profit`
   was registered from a Python rewrite of it.) A namesake NEWER than the registration is `UPDATE`:
   a genuine extend candidate, and approving it still refuses with the `update --name …` command.
+- **A candidate is identified by its bytes, not its path.** A symlink in scratch is a pointer, so
+  it is never offered (the file it points at is judged once, on its own path); identical bytes are
+  ONE row, the newest revision winning; and anything byte-identical to a registered entry's `bin`,
+  its `selftest`, or the lane's own `bin/`/`selftests/`/`opencode/` source is `ALREADY INDEXED`.
+  Without this, a `cp -r` of the lane and a tree of symlinks into it filled the queue with twelve
+  rows of copies of six files (measured, 2026-11-30) and every one of them looked like work to do.
 - **Row numbers stay contiguous after filtering**, because the sidebar addresses rows by number.
 
 Register it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `opencode.jsonc`):
