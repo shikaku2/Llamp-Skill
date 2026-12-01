@@ -24,6 +24,19 @@ Measured here (2026-11-30): opencode-pty reports 209% of its own RSS, and restic
 credited while its VmRSS reads 3.5 GB. Use the number to decide whether an RSS read is
 trustworthy at all - not as an amount to subtract from one.
 
+How to run a process - and its whole child tree - with NO merging, so the RSS you read is the
+honest one: KSM is a per-UNIT cgroup property, so turning it off is a systemd job, not an env var.
+- A long-running service: put `MemoryKSM=no` in the unit's [Service] section (this is exactly
+  what the llama.cpp serving units do; measured 549 MB merged vs 2,338 MB honest).
+- An ad-hoc script plus every process it forks:
+      systemd-run --user -p MemoryKSM=no ./script.sh
+  Use --user on an unprivileged box; the system scope needs root and answers "Access denied".
+  (systemd >= 255; --collect/--pipe/--wait as usual.)
+Because it is a cgroup property, the script AND every child it spawns stay in that unit's cgroup and
+inherit the flag, which is why the one setting fixed a whole process FAMILY, not only the parent.
+A system-wide default also exists (`DefaultMemoryKSM=` in system.conf); prefer the per-unit form
+so you do not disable merging for every unit on the box.
+
 Grouping, and why a naive per-`comm` version was wrong. `comm` is TRUNCATED to 15 chars
 (`chrome_crashpad_handler` reads as `chrome_crashpad`), and both browsers rename their children
 -   firefox: "Isolated Web Co", "WebExtensions", "Privileged Cont", "RDD Process",
