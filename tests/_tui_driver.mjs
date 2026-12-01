@@ -55,6 +55,21 @@ if (process.argv[3] === "--setup-only") {
   process.exit(0)
 }
 
+// --sweep-only: cover the IDLE SWEEP's code path WITHOUT waiting 6 real minutes. The idle
+// timer (SWEEP_MS = 6 min) just calls sweep(); the /llamp-refresh command calls that SAME
+// sweep() directly. Reset the counter first so we measure ONLY what the sweep opened: with the
+// dialog closed, a sweep must open 0 dialogs (it ends in redraw(), which is gated on `open`).
+// Pre-fix it called review() -> dialog.show() and opened 1.
+if (process.argv[3] === "--sweep-only") {
+  const refresh = cmds.flatMap((c) => (c && c.commands) || []).find((c) => c.id === "llamp.refresh")
+  showCount = 0 // isolate the sweep from the startup probe cfg.setup() already ran
+  if (refresh) refresh.run()
+  let w = 0
+  while (showCount === 0 && w < 8000) { await sleep(250); w += 250 }
+  console.log(JSON.stringify({ sweepShowCount: showCount, waitedMs: w }, null, 1))
+  process.exit(0)
+}
+
 const review = cmds.flatMap((c) => (c && c.commands) || []).find((c) => c.id === "llamp.review")
 if (!review) {
   console.log(JSON.stringify({ error: "no llamp.review command registered" }))

@@ -216,6 +216,51 @@ class TestReviewPopup(unittest.TestCase):
             self.assertEqual(data["setupShowCount"], 0,
                              f"setup opened the dialog {data['setupShowCount']}x with no click")
 
+    @unittest.skipUnless(ESBUILD and NODE, "needs esbuild and node to drive the TUI plugin")
+    def test_sweep_never_opens_the_dialog(self):
+        """The IDLE SWEEP must not pop the review dialog open either.
+
+        The live timer fires sweep() on a 6-minute interval (SWEEP_MS), which is too long to wait
+        for in a test - but the /llamp-refresh command calls the SAME sweep() directly, so driving
+        it with the dialog closed exercises the identical code path. sweep() ends in redraw(), which
+        is gated on `open`; a closed panel must stay closed (only its sidebar counters move). The
+        driver's --sweep-only resets the dialog counter, runs sweep() via that command, and reports
+        how many dialogs it opened: 0 with the fix, 1 without.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            lamp = home / ".agents" / "llamp"
+            (lamp / "bin").mkdir(parents=True)
+            (lamp / "bin" / "llamp-index").symlink_to(DEFAULT_CLI)
+            (lamp / "llamp.md").write_text((LANE / "llamp.md").read_text(encoding="utf-8"),
+                                          encoding="utf-8")
+            (lamp / "selftests").mkdir()
+            (lamp / "selftests" / "llamp-index.py").write_text(
+                "# fixture stub probe\nprint('OK: fixture probe')\n", encoding="utf-8")
+            (lamp / "pending.json").write_text(json.dumps(
+                {"generated": "2026-11-30T00:00:00", "candidates": [], "declined": [],
+                 "superseded": [], "folded": {"duplicates": [], "already_indexed": [],
+                                              "pointers": []}}, indent=1), encoding="utf-8")
+
+            bundle = Path(tmp) / "plugin.mjs"
+            r = subprocess.run(
+                [ESBUILD, str(LANE / "opencode" / "llamp-review" / "tui.tsx"),
+                 "--bundle", "--platform=node", "--format=esm",
+                 f"--alias:@opencode/plugin/tui={LANE / 'tests' / '_tui_shim_tui.js'}",
+                 f"--inject:{LANE / 'tests' / '_tui_shim_jsx.js'}",
+                 "--jsx-factory=__jsx", f"--outfile={bundle}"],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, f"esbuild: {r.stderr[:400]}")
+            self.assertTrue(bundle.is_file(), "no bundle written")
+
+            out = subprocess.run(
+                [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), "--sweep-only"],
+                env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
+            data = json.loads(out.stdout)
+            self.assertEqual(data["sweepShowCount"], 0,
+                             f"the sweep opened the dialog {data['sweepShowCount']}x with no click")
+
     def test_the_plugin_ships_no_personal_paths(self):
         body = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
         self.assertNotIn("/home/", body, "a personal home path in a public plugin")
