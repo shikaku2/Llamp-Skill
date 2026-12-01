@@ -153,6 +153,23 @@ class TestReviewPopup(unittest.TestCase):
         self.assertTrue(any("cpt-lint" in p or "cpt_lint" in p for p in declined_paths),
                         f"the retired bin was not tombstoned: {declined_paths}")
 
+        # 5b. the redraw updates the ON-SCREEN list, not just the file. The dialog is a static
+        #     closure, so without a re-show the retired row would STILL be rendered and the click
+        #     would look like nothing happened (its toast sits behind the opaque panel). The
+        #     entry was present in the first render and must be GONE from the re-shown one.
+        joined_before = " ".join(data["texts"])
+        joined_after = " ".join(data["textsAfter"])
+        self.assertIn("cpt-lint", joined_before, "the pre-click render should show cpt-lint")
+        self.assertNotIn("cpt-lint", joined_after,
+                        "cpt-lint is still on screen after the retire: the dialog did not redraw")
+        # and the header count the user reads drops by one, in the live view
+        import re as _re
+        m1 = _re.search(r"llamps \((\d+),", joined_before)
+        m2 = _re.search(r"llamps \((\d+),", joined_after)
+        self.assertTrue(m1 and m2)
+        self.assertEqual(int(m1.group(1)) - 1, int(m2.group(1)),
+                        f"header count did not drop: {m1.group(1)} -> {m2.group(1)}")
+
     def test_the_plugin_ships_no_personal_paths(self):
         body = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
         self.assertNotIn("/home/", body, "a personal home path in a public plugin")

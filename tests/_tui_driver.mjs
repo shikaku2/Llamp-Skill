@@ -103,10 +103,24 @@ if (plainRow) plainRow.attrs.onMouseDown({ button: 0 })
 if (entryRow) entryRow.attrs.onMouseDown({ button: 2 })
 await sleep(3200) // the decline probes AND the retire's probeAll(true) re-measure
 
+// re-walk the dialog AFTER the actions: the redraw must have replaced it, so the retired entry is
+// gone from the ON-SCREEN list (not merely from disk) — this is the "looks like nothing happened"
+// fix, and the only way to tell it from a change that only touched the file.
+const textsAfter = []
+const walkAfter = (n) => {
+  if (typeof n === "string") { textsAfter.push(n); return }
+  if (Array.isArray(n)) { n.forEach(walkAfter); return }
+  if (n && typeof n === "object") {
+    Object.values(n).forEach((v) => { if (v && typeof v === "object") walkAfter(v) })
+  }
+}
+walkAfter(dialog)
+
 console.log(JSON.stringify({
   dialog: dialog !== null,
   waitedMs: waited,
   texts,
+  textsAfter,
   clickables: clickables.map((c) => c.text.slice(0, 140)),
   toastsAfterClicks: toasts.slice(before),
 }, null, 1))

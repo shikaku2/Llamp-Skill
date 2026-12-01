@@ -243,6 +243,8 @@ export default Plugin.define({
     let explicitClose = false
     let reopening = false
     let dialogShownAt = 0
+    let redrawing = false // a programmatic re-show after an action, not a user close
+    let lastNote = ""    // the last action's result, shown INLINE so a covered toast cannot hide it
 
     let busy = 0 // ANY llamp work in flight (sweep or probe): one timer, shared, ref-counted
     const startSpin = () => {
@@ -293,12 +295,16 @@ export default Plugin.define({
       refreshUI()
       const n = readQueue().rows.length
       if (n > 0) {
+        lastNote = `${n} candidate(s) out of scratch — the 7-day clock is running`
         context.ui.toast.show({
           title: "llamp",
           message: `${n} candidate(s) out of scratch — /llamp to review; the 7-day clock is running`,
           variant: "warning",
         })
+      } else {
+        lastNote = "swept scratch: nothing new to promote"
       }
+      redraw()
       stopSpin()
     }
 
@@ -309,6 +315,8 @@ export default Plugin.define({
       await probeAll(true)
       probing = false
       refreshUI()
+      lastNote = `re-measured every probe (${probes.rows.length} entries)`
+      redraw()
       stopSpin()
     }
 
@@ -336,6 +344,7 @@ export default Plugin.define({
         return
       }
       const line = (out.stdout || "").trim().split("\n")[0] || "(no output)"
+      lastNote = line
       if (op === "deny") {
         context.ui.toast.show({ title: "llamp", message: line.slice(0, 130), variant: "warning" })
       } else if (line.startsWith("REFUSE")) {
@@ -345,13 +354,7 @@ export default Plugin.define({
       } else {
         context.ui.toast.show({ title: "llamp", message: line.slice(0, 130), variant: "success" })
       }
-      // the index just moved: drop the verdict cache and re-measure, so the counts
-      // in the header belong to the index on screen.
-      probes = { ...EMPTY_PROBES }
-      startSpin()
-      await probeAll(true)
-      stopSpin()
-      refreshUI()
+      redraw()
     }
 
     // A click in the DECLINED section. It can never un-deny - declines are tombstones by policy
@@ -361,6 +364,7 @@ export default Plugin.define({
     const declineNote = (path: string) => {
       const name = entryForPath(path)
       if (name) {
+        lastNote = `${clipTail(path, 54)} is declined AND registered as ${name} — probing that entry`
         context.ui.toast.show({ title: "llamp",
           message: `${clipTail(path, 54)} is declined AND registered as ${name} - probing that entry`,
           variant: "warning" })
@@ -370,16 +374,20 @@ export default Plugin.define({
       const st = statOf(path)
       const stem = path.replace(/^.*\//, "").replace(/\.(py|sh)$/, "").toLowerCase()
       if (!st) {
+        lastNote = `${clipTail(path, 54)}: gone from disk — the tombstone is all that remembers it`
         context.ui.toast.show({ title: "llamp",
           message: `${clipTail(path, 54)}: gone from disk - the tombstone is all that remembers it`,
           variant: "warning" })
+        redraw()
         return
       }
+      lastNote = `${clipTail(path, 54)} stays declined forever — re-register deliberately with llamp-index add`
       context.ui.toast.show({ title: "llamp",
         message: `${clipTail(path, 54)} (${st.split(":")[0]} B, still on disk) stays declined forever - `
                + `re-register deliberately: llamp-index add --name ${stem} --what "..." `
                + `--when "..." --bin ${path}`,
         variant: "warning" })
+      redraw()
     }
 
     const reprobe = async (name: string) => {
@@ -389,11 +397,13 @@ export default Plugin.define({
         return
       }
       refreshUI()
+      lastNote = `${name}: ${r.state} — tier ${r.tier}`
       context.ui.toast.show({
         title: "llamp",
         message: `${name}: ${r.state} — tier ${r.tier}${r.state === "OK" ? ` · ${r.detail}` : ` · ${r.detail}`.slice(0, 120)}`,
         variant: r.state === "OK" ? "success" : "warning",
       })
+      redraw()
     }
 
     // The index-changing counterpart of approve/deny: retire a REGISTERED entry. Index-only +
@@ -406,16 +416,10 @@ export default Plugin.define({
       const out = await cli(["--index", INDEX, "retire", "--name", name])
       const line = (out || "").trim().split("\n")[0] || `llamp-index retire --name ${name} failed`
       const done = line.startsWith("RETIRED") || line.startsWith("REMOVED")
+      lastNote = line
       context.ui.toast.show({ title: "llamp", message: line.slice(0, 190),
         variant: done ? "success" : "error" })
-      if (!done) return
-      // the index just moved: drop the verdict cache and re-measure so the header counts belong
-      // to the index now on screen (same as approve/deny did).
-      probes = { ...EMPTY_PROBES }
-      startSpin()
-      await probeAll(true)
-      stopSpin()
-      refreshUI()
+      redraw()
     }
 
     const review = async () => {
@@ -479,6 +483,12 @@ export default Plugin.define({
                   + `entry: left-click re-probe · right-click retire  |  `
                   + `declined: left-click probe-or-report  |  queue generated ${q.gen || "never"}`}
               </text>
+              {/* the dialog's opaque panel sits over the app area, so a toast fired while it is
+                  open is covered. The last action's result is echoed here instead: it is IN the
+                  dialog, so the click is never invisible. */}
+              {lastNote ? (
+                <text fg={context.theme.text.base} flexShrink={0}>{`  → ${lastNote.slice(0, 150)}`}</text>
+              ) : null}
 
               {/* the lists scroll; the header and the buttons below do not, so a long index
                    never pushes the buttons off-screen (measured: 9 pending + 9 llamps + 1
@@ -662,6 +672,9 @@ export default Plugin.define({
           )
         },
         () => {
+          // a re-show after an action is not a user close: swallow the on-close so the reopen
+          // guard does not fire a SECOND, spurious review() on top of the one redraw just did.
+          if (redrawing) { redrawing = false; return }
           // The 1-second guard cpu-arc needed, for the same two reasons: the OPENING
           // click's mouse-up lands on the brand-new backdrop (mitigated by opening on
           // mouse-UP, not down), and a row click's write reconciles the rows mid-click,
@@ -677,6 +690,16 @@ export default Plugin.define({
       )
       context.ui.dialog.set({ size: "large", centered: true })
       dialogShownAt = Date.now()
+    }
+
+    // A visible change IS the feedback. The dialog's content is a static closure (read at show
+    // time), so after an action edits llamp.md / pending.json the on-screen list would otherwise
+    // keep showing the old rows and the click would look like it did nothing — and its toast is
+    // covered by the panel anyway. Re-showing re-reads the queue, re-measures the index, and
+    // updates the header counts, so the row that was approved/denied/retired simply moves or goes.
+    const redraw = () => {
+      redrawing = true
+      void review()
     }
 
     context.keymap.layer(() => ({
