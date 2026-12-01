@@ -14,6 +14,7 @@ const cfg = mod.default
 const cmds = []
 const toasts = []
 let dialog = null
+let showCount = 0 // how many times ANYTHING called dialog.show(); setup MUST NOT, only a click/slash
 
 const context = {
   theme: { text: { base: "base", muted: "muted", faint: "faint" } },
@@ -34,7 +35,7 @@ const context = {
     slot: () => {},
     toast: { show: (o) => { toasts.push(o.message) } },
     dialog: {
-      show: (open) => { dialog = open() },
+      show: (open) => { showCount++; dialog = open() },
       clear: () => {},
       set: () => {},
     },
@@ -42,6 +43,17 @@ const context = {
 }
 
 cfg.setup(context)
+
+// --setup-only: reproduce the reported bug. cfg.setup() fires the startup probeNow(), which
+// used to end with redraw() -> review() -> dialog.show(), so the panel popped itself open a few
+// seconds after launch (and again after every idle sweep). Setup alone MUST open NOTHING: only a
+// click or a /llamp call may. Wait past the setup probe, then report how many dialogs opened.
+if (process.argv[3] === "--setup-only") {
+  let w = 0
+  while (showCount === 0 && w < 8000) { await sleep(250); w += 250 }
+  console.log(JSON.stringify({ setupShowCount: showCount, waitedMs: w }, null, 1))
+  process.exit(0)
+}
 
 const review = cmds.flatMap((c) => (c && c.commands) || []).find((c) => c.id === "llamp.review")
 if (!review) {

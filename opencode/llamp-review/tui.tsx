@@ -267,6 +267,7 @@ export default Plugin.define({
     let reopenLeft = 0
     let explicitClose = false
     let reopening = false
+    let open = false // IS the review dialog CURRENTLY showing? redraw() must not pop it open
     let dialogShownAt = 0
     let redrawing = false // a programmatic re-show after an action, not a user close
     let lastNote = ""    // the last action's result, shown INLINE so a covered toast cannot hide it
@@ -477,6 +478,7 @@ export default Plugin.define({
       if (!reopening) reopenLeft = 1
       explicitClose = false
       reopening = false
+      open = true // from here on the dialog IS up, so redraw() may refresh it
       const es = probes.rows.slice().sort((a: any, b: any) => rankOf(a.state) - rankOf(b.state) || cmpName(a, b))
       const measured = es.filter((e: any) => e.state === "OK").length
       const head = `llamp  ${es.length} entries (${measured} measured) · ${q.rows.length} pending · `
@@ -708,7 +710,8 @@ export default Plugin.define({
         () => {
           // a re-show after an action is not a user close: swallow the on-close so the reopen
           // guard does not fire a SECOND, spurious review() on top of the one redraw just did.
-          if (redrawing) { redrawing = false; return }
+          if (redrawing) { redrawing = false; return } // a re-show, not a close: the dialog stays open
+          open = false // a real dismissal: nothing is on screen until review()/the reopen guard runs
           // The 1-second guard cpu-arc needed, for the same two reasons: the OPENING
           // click's mouse-up lands on the brand-new backdrop (mitigated by opening on
           // mouse-UP, not down), and a row click's write reconciles the rows mid-click,
@@ -732,6 +735,13 @@ export default Plugin.define({
     // covered by the panel anyway. Re-showing re-reads the queue, re-measures the index, and
     // updates the header counts, so the row that was approved/denied/retired simply moves or goes.
     const redraw = () => {
+      // Only re-show an ALREADY-open dialog: a user action (approve/deny/retire/re-probe) just
+      // changed disk while the review panel was on screen. A background pass - the setup probe
+      // (probeNow at launch) or the idle sweep - MUST NOT pop the panel open. That was the bug:
+      // both end with redraw(), so review() opened the dialog on its own, seconds after launch and
+      // again after each idle sweep. The sidebar counters are refreshed independently by refreshUI(),
+      // which every background pass already calls, so a closed panel simply updates the counters.
+      if (!open) return
       redrawing = true
       void review()
     }

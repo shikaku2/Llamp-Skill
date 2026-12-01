@@ -170,6 +170,52 @@ class TestReviewPopup(unittest.TestCase):
         self.assertEqual(int(m1.group(1)) - 1, int(m2.group(1)),
                         f"header count did not drop: {m1.group(1)} -> {m2.group(1)}")
 
+    @unittest.skipUnless(ESBUILD and NODE, "needs esbuild and node to drive the TUI plugin")
+    def test_setup_probe_never_opens_the_dialog(self):
+        """The startup probe AND the idle sweep must NOT pop the review dialog open.
+
+        Reported bug: the panel appeared on its own a few seconds after launching the TUI, and
+        again after an indeterminate wait. Cause: `probeNow` (fired at setup) and `sweep` (fired on
+        the idle interval) both end in `redraw()`, and `redraw` used to call `review()` unconditionally
+        -> `dialog.show()` opened the panel with no click. `redraw` is now gated on an `open` flag;
+        background passes refresh the SIDEBAR counters via refreshUI instead. The `--setup-only` driver
+        runs cfg.setup() (which fires probeNow) and NOTHING else, then reports how many dialogs opened:
+        0 with the fix, >=1 without it.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            lamp = home / ".agents" / "llamp"
+            (lamp / "bin").mkdir(parents=True)
+            (lamp / "bin" / "llamp-index").symlink_to(DEFAULT_CLI)
+            (lamp / "llamp.md").write_text((LANE / "llamp.md").read_text(encoding="utf-8"),
+                                          encoding="utf-8")
+            (lamp / "selftests").mkdir()
+            (lamp / "selftests" / "llamp-index.py").write_text(
+                "# fixture stub probe\nprint('OK: fixture probe')\n", encoding="utf-8")
+            (lamp / "pending.json").write_text(json.dumps(
+                {"generated": "2026-11-30T00:00:00", "candidates": [], "declined": [],
+                 "superseded": [], "folded": {"duplicates": [], "already_indexed": [],
+                                              "pointers": []}}, indent=1), encoding="utf-8")
+
+            bundle = Path(tmp) / "plugin.mjs"
+            r = subprocess.run(
+                [ESBUILD, str(LANE / "opencode" / "llamp-review" / "tui.tsx"),
+                 "--bundle", "--platform=node", "--format=esm",
+                 f"--alias:@opencode/plugin/tui={LANE / 'tests' / '_tui_shim_tui.js'}",
+                 f"--inject:{LANE / 'tests' / '_tui_shim_jsx.js'}",
+                 "--jsx-factory=__jsx", f"--outfile={bundle}"],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, f"esbuild: {r.stderr[:400]}")
+            self.assertTrue(bundle.is_file(), "no bundle written")
+
+            out = subprocess.run(
+                [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), "--setup-only"],
+                env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
+            data = json.loads(out.stdout)
+            self.assertEqual(data["setupShowCount"], 0,
+                             f"setup opened the dialog {data['setupShowCount']}x with no click")
+
     def test_the_plugin_ships_no_personal_paths(self):
         body = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
         self.assertNotIn("/home/", body, "a personal home path in a public plugin")
