@@ -244,3 +244,9 @@ it dodges a measured failure mode: with a router, mis-routes grew 4 → 27 as th
 tens of entries, not thousands.
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+<sub>…because "llamp" is secretly a lamp.</sub>
+
+![a lamp](lamp.jpg)
