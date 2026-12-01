@@ -795,6 +795,150 @@ def _db_candidates(db: Path, since_ms: int, top: int) -> list:
     return out[:top]
 
 
+# --- cross-harness session stores -----------------------------------------------------------
+# opencode keeps a SQLite session DB; Codex and Claude Code keep per-session JSONL transcripts.
+# `seed --harness` can read all three, so a machine that also runs Codex or Claude Code seeds
+# from what THOSE agents wrote. Two rules this must honour: (a) the formats are vendor-versioned
+# and drift, so a probe that stops finding tool records is a schema change to flag, never a
+# claim that the agent wrote nothing; (b) secrets and other people's vendored source are NEVER
+# surfaced as candidates, however deep they sit under these roots (auth.json, .credentials,
+# Cookies, tokens, .pem, the 1.7 GB extensions tree, 10 GB VM images, Crashpad, browser state).
+CODEX_PROBES = ("~/.codex",)
+CLAUDE_PROBES = ("~/.claude", "~/.config/Claude")  # ~/.claude = CLI transcripts; ~/.config/Claude = desktop app
+BADSEG_RE = re.compile(r"/(extensions|node_modules|Crashpad|vm_bundles|cache|Cache|blob_storage|IndexedDB|Session Storage|ipc)/")
+SECRET_RE = re.compile(r"(?i)(auth|credential|secret|token|cookie|apikey|api_key|access_key|\.pem$|\.key$|/\.env)")
+
+
+def _bad_candidate(path: str) -> bool:
+    """A path no human would want promoted: credentials, browser/VM state, or vendored source."""
+    if not path:
+        return True
+    p = path.replace("\\", "/")
+    if BADSEG_RE.search(p):
+        return True
+    if SECRET_RE.search(p):
+        return True
+    return False
+
+
+def _clean_path(p: str) -> bool:
+    """A captured token must actually look like a path before it becomes a candidate. Transcript
+    JSON leaks like `str:\\n./restic-indicator.py` carry a colon/backslash/control char; a real
+    path here never does. Relative paths are allowed (they resolve at the agent's cwd, or are flagged
+    GONE by the recover hint)."""
+    if not p or re.search(r"[\n\t\\]", p):
+        return False
+    if ":" in p:
+        return False
+    return bool(re.match(r"^(~|\.\.?/|/|[A-Za-z0-9_])", p))
+
+
+def _iter_strings(obj):
+    """Yield every nested string value in a decoded JSON object (command text, patch text, ...)."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _iter_strings(v)
+
+
+def _finish_rows(agg: dict) -> list:
+    """Close an aggregator into the SAME row shape _db_candidates returns, so seed can union
+    sources and post-process them identically (verdict/overlap/tracked/cost)."""
+    out = []
+    for path, e in agg.items():
+        exists = os.path.exists(path)
+        size = os.path.getsize(path) if exists else e["bytes"]
+        doc = e["doc"]
+        if not doc and exists:
+            try:
+                doc = _doc_of(Path(path).read_text(encoding="utf-8", errors="ignore")[:4000])
+            except OSError:
+                pass
+        out.append({"path": path, "writes": e["writes"], "edits": e["edits"], "size": size,
+                    "exists": exists, "via": e["via"], "doc": doc, "sessions": [],
+                    "cost": size * (e["writes"] + 0.5 * e["edits"])})
+    out.sort(key=lambda r: -r["cost"])
+    return out
+
+
+def _jsonl_records(root: Path, sub: str):
+    """Tolerant JSONL walk of <root>/<sub>/**: a bad line is skipped, not fatal (format drift)."""
+    if not root.is_dir():
+        return
+    for f in sorted(root.glob(f"{sub}/**/*.jsonl")):
+        try:
+            with f.open(encoding="utf-8", errors="ignore") as h:
+                for line in h:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        yield json.loads(line)
+                    except Exception:
+                        continue
+        except OSError:
+            continue
+
+
+def _codex_candidates() -> list:
+    """Scripts a Codex session wrote. Codex rollout JSONL keeps sparse tool-call records; the
+    file-creating signal is a function_call whose arguments name a .py/.sh file, plus any shell
+    heredoc write. .py/.sh only; the denylist drops credentials and vendored trees."""
+    root = next((Path(os.path.expanduser(p)) for p in CODEX_PROBES if Path(os.path.expanduser(p)).is_dir()), None)
+    if root is None:
+        return []
+    agg: dict = {}
+    def bump(p, kind):
+        if not _clean_path(p) or not re.search(r"\.(py|sh)$", p) or _bad_candidate(p):
+            return
+        e = agg.setdefault(p, {"writes": 0, "edits": 0, "bytes": 0, "doc": "", "sessions": [], "via": "codex"})
+        e["edits" if kind == "edit" else "writes"] += 1
+    for r in _jsonl_records(root, "sessions"):
+        pl = r.get("payload") or {}
+        if pl.get("type") == "function_call":
+            a_ = pl.get("arguments")
+            if isinstance(a_, str):
+                try:
+                    a_ = json.loads(a_)
+                except Exception:
+                    a_ = {}
+            if isinstance(a_, dict):
+                tgt = str(a_.get("path") or a_.get("file_path") or a_.get("filename") or "")
+                bump(tgt, "write")
+        for v in _iter_strings(pl):
+            for rx in (WRITE_RE, TEE_RE):
+                for m in rx.finditer(v):
+                    bump(f"{m.group(1)}.{m.group(2)}", "write")
+    return _finish_rows(agg)
+
+
+def _claude_candidates() -> list:
+    """Scripts a Claude Code session wrote. CLI transcripts under <root>/projects/ carry tool_use
+    blocks (Write/Edit) whose input names the file_path. ~/.config/Claude is the DESKTOP app (mostly
+    browser state); ~/.claude is the CLI - both probed, junk denied by _bad_candidate."""
+    agg: dict = {}
+    def bump(p, kind):
+        if not _clean_path(p) or not re.search(r"\.(py|sh)$", p) or _bad_candidate(p):
+            return
+        e = agg.setdefault(p, {"writes": 0, "edits": 0, "bytes": 0, "doc": "", "sessions": [], "via": "claude"})
+        e["edits" if kind == "edit" else "writes"] += 1
+    for probe in CLAUDE_PROBES:
+        root = Path(os.path.expanduser(probe))
+        for r in _jsonl_records(root, "projects"):
+            content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        inp = blk.get("input") or {}
+                        p = str(inp.get("file_path") or inp.get("path") or "")
+                        bump(p, "edit" if "edit" in (blk.get("name") or "").lower() else "write")
+    return _finish_rows(agg)
+
+
 def cmd_seed(a) -> int:
     """Initial seeding from a harness session DB: what did we already derive, and how often?
 
@@ -803,15 +947,40 @@ def cmd_seed(a) -> int:
     answer as suggested `what`/`when`; without it, the tool prints the prompt for you to paste and
     the draft `add` lines with `<FILL …>` holes. Nothing is ever written to the index.
     """
-    db = Path(os.path.expanduser(a.db)) if a.db else next(
-        (Path(os.path.expanduser(p)) for p in DB_PROBES if Path(os.path.expanduser(p)).exists()), None)
-    if db is None or not db.exists():
-        print(f"REFUSE: no session DB found. Tried: {', '.join(DB_PROBES)} \u2013 other harnesses are not\n"
-              f"      wired yet; pass --db <path> for a SQLite session store with session_part(type,data).")
-        return 1
+    harness = getattr(a, "harness", "opencode")
+    want = {"opencode": ["opencode"], "codex": ["codex"], "claude": ["claude"],
+            "all": ["opencode", "codex", "claude"]}[harness]
     es = parse_index(Path(a.index))
     bins = {os.path.realpath(os.path.expanduser(e.get("bin", ""))) for e in es}
-    rows = _db_candidates(db, a.since, a.top)
+    by_path: dict = {}
+
+    def add_rows(rows):
+        for r in rows:
+            k = os.path.realpath(os.path.expanduser(r["path"]))
+            prev = by_path.get(k)
+            if prev is None or r["cost"] > prev["cost"]:
+                by_path[k] = r
+
+    src_note = []
+    if "opencode" in want:
+        db = Path(os.path.expanduser(a.db)) if a.db else next(
+            (Path(os.path.expanduser(p)) for p in DB_PROBES if Path(os.path.expanduser(p)).exists()), None)
+        if db and db.exists():
+            add_rows(_db_candidates(db, a.since, a.top))
+            src_note.append(f"opencode session DB: {db}")
+        elif want == ["opencode"]:
+            print(f"REFUSE: no session DB found. Tried: {', '.join(DB_PROBES)} \u2013 pass --db <path>"
+                  " for a SQLite store with session_part(type,data), or seed another harness with --harness.")
+            return 1
+        else:
+            src_note.append("opencode session DB: not found (skipped)")
+    if "codex" in want:
+        add_rows(_codex_candidates())
+        src_note.append("codex sessions: " + ", ".join(CODEX_PROBES) + "/sessions")
+    if "claude" in want:
+        add_rows(_claude_candidates())
+        src_note.append("claude code sessions: " + ", ".join(CLAUDE_PROBES) + "/projects")
+    rows = list(by_path.values())
     cands = []
     for r in rows:
         if r["path"] in ("", "-"):
@@ -828,9 +997,9 @@ def cmd_seed(a) -> int:
         print(json.dumps(cands, indent=1))
         return 0
     if not cands:
-        print("no script-writing found in the DB \u2013 nothing to seed")
+        print("no script-writing found in these harness(es) \u2013 nothing to seed")
         return 0
-    print(f"session DB: {db}\n{len(cands)} script(s) ever written by this harness, ranked by derivation "
+    print(f"{'; '.join(src_note)}\n{len(cands)} script(s) ever written by the selected harness(es), ranked by derivation "
           f"cost (bytes x times touched); {sum(1 for c in cands if not c['exists'])} no longer on disk.\n")
     for r in cands:
         print(f"{r['verdict']:6s} {r['path']}")
@@ -1299,6 +1468,9 @@ def main() -> int:
 
     p = sub.add_parser("seed")
     p.add_argument("--db", default="", help="session DB; default probes ~/.local/share/opencode/opencode.db")
+    p.add_argument("--harness", choices=("opencode", "codex", "claude", "all"), default="opencode",
+                   help="which agent(s) to seed from: opencode (SQLite session DB), codex (~/.codex/sessions), "
+                        "claude (~/.claude/projects CLI transcripts), or all")
     p.add_argument("--since", type=int, default=0, help="epoch ms: ignore parts older than this")
     p.add_argument("--top", type=int, default=25)
     p.add_argument("--json", action="store_true")

@@ -427,5 +427,94 @@ class TestRoundTrip(unittest.TestCase):
         self.assertTrue(after.startswith(before.rstrip("\n") + "\n"), "an earlier entry was touched")
 
 
+class TestCrossHarnessSeed(unittest.TestCase):
+    """`seed --harness {codex,claude}` reads another agent's transcripts for scripts it WROTE.
+
+    The transcripts are vendor-versioned and also full of things that must never surface as
+    candidates: credentials, browser/VM state, and other people's vendored source. These tests
+    build synthetic transcripts in a temp dir and assert the real signal is extracted while the
+    junk and the format-drift garbage are dropped. The probes are pointed at the temp tree by
+    overwriting the module-level CODEX_PROBES / CLAUDE_PROBES the extractors read at call time.
+    """
+
+    def _restore_probes(self):
+        li.CODEX_PROBES, li.CLAUDE_PROBES = self._saved
+
+    def setUp(self):
+        self._saved = (li.CODEX_PROBES, li.CLAUDE_PROBES)
+        self.addCleanup(self._restore_probes)
+
+    def test_clean_path_rejects_format_drift_garbage(self):
+        # the exact leak shapes the first cut produced: a serialized-JSON colon + escaped newline
+        self.assertFalse(li._clean_path("str:\\n./restic_indicator.py"), "colon/backslash garbage must be rejected")
+        self.assertFalse(li._clean_path("0:\\nfoo.py"))
+        self.assertFalse(li._clean_path("a:b.py"), "a colon is not a path here")
+        for ok in ("/tmp/x.py", "./x.py", "x.py", "~/x.py", "sub/dir/y.sh"):
+            self.assertTrue(li._clean_path(ok), ok)
+
+    def test_bad_candidate_denies_secrets_and_vendored_trees(self):
+        for bad in ("/Users/u/.codex/auth.json", "/x/.credentials/tool.py",
+                    "/ext/node_modules/pkg/bad.py", "/a/Crashpad/y.py",
+                    "/c/vm_bundles/rootfs.py", "/d/cookies/token.py"):
+            self.assertTrue(li._bad_candidate(bad), bad)
+        self.assertFalse(li._bad_candidate("/Users/u/work/helper.py"))
+        self.assertFalse(li._bad_candidate("./scratch.py"))
+
+    def test_codex_extractor_finds_writes_and_drops_junk(self):
+        with tempfile.TemporaryDirectory() as td:
+            sess = Path(td) / "sessions"
+            sess.mkdir()
+            def line(payload, t="response_item"):
+                return json.dumps({"payload": payload, "timestamp": "2026-01-01T00:00:00", "type": t}) + "\n"
+            recs = [
+                # a real file-creating tool call (arguments as a dict), and the string-args form
+                {"type": "function_call", "arguments": {"path": "/tmp/real/real_script.py"}},
+                {"type": "function_call", "arguments": json.dumps({"path": "/tmp/real/other_script.sh"})},
+                # a shell heredoc write recovered from command text
+                {"type": "event_msg", "info": "ran: cat > /tmp/real/heredoc.py <<'EOF' ... EOF"},
+                # denied: credentials, vendored tree
+                {"type": "function_call", "arguments": {"path": "/Users/u/node_modules/pkg/bad.py"}},
+                {"type": "function_call", "arguments": {"path": "/Users/u/.credentials/tool.py"}},
+                # drift: a message string that ONLY a serialized-blob scan would mangle into a path
+                {"type": "message", "content": "note about str:\\n./restic_indicator.py"},
+            ]
+            (sess / "rollout.jsonl").write_text(
+                "".join(line(p) for p in recs), encoding="utf-8")
+            li.CODEX_PROBES = (str(td),)
+            rows = {r["path"]: r for r in li._codex_candidates()}
+        self.assertIn("/tmp/real/real_script.py", rows)
+        self.assertIn("/tmp/real/other_script.sh", rows)
+        self.assertIn("/tmp/real/heredoc.py", rows)
+        self.assertNotIn("/Users/u/node_modules/pkg/bad.py", rows)
+        self.assertNotIn("/Users/u/.credentials/tool.py", rows)
+        for p in rows:  # no garbage path survived: no colon, no backslash, no newline
+            self.assertNotIn(":", p)
+            self.assertNotIn("\\", p)
+            self.assertNotIn("\n", p)
+
+    def test_claude_extractor_reads_tool_use_blocks(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "projects"
+            proj.mkdir()
+            def rec(content):
+                return json.dumps({"type": "assistant",
+                                   "message": {"role": "assistant", "content": content}}) + "\n"
+            blocks = [
+                {"type": "tool_use", "name": "Write", "input": {"file_path": "/tmp/proj/app.py", "content": "x"}},
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": "/tmp/proj/patched.py"}},
+                {"type": "tool_use", "name": "Write", "input": {"file_path": "/tmp/proj/node_modules/z.py"}},
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "/tmp/proj/data.json"}},
+            ]
+            (proj / "s.jsonl").write_text(rec(blocks), encoding="utf-8")
+            li.CLAUDE_PROBES = (str(td),)
+            rows = {r["path"]: r for r in li._claude_candidates()}
+        self.assertIn("/tmp/proj/app.py", rows)
+        self.assertIn("/tmp/proj/patched.py", rows)
+        self.assertEqual(rows["/tmp/proj/app.py"]["writes"], 1)
+        self.assertEqual(rows["/tmp/proj/patched.py"]["edits"], 1)
+        self.assertNotIn("/tmp/proj/node_modules/z.py", rows, "vendored tree denied")
+        self.assertNotIn("/tmp/proj/data.json", rows, "only .py/.sh are seed candidates")
+
+
 if __name__ == "__main__":
     unittest.main()

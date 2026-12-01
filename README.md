@@ -54,14 +54,20 @@ index for `NEW` vs `UPDATE`:
 ```bash
 llamp-index seed --top 25
 llamp-index seed --db ~/.local/share/opencode/opencode.db --json
+llamp-index seed --harness all          # opencode + codex (~/.codex) + claude (~/.claude)
 llamp-index seed --llm 'your-cli-model'    # candidates arrive as JSON on stdin
 ```
 
 Three honest limits, printed by the tool itself:
 
-- **One harness implemented.** OpenCode's DB (`session_part` tool rows: `write`, `edit`, and shell
-  commands that redirect a heredoc into a `.py`/`.sh`) is read. Other harnesses are pending — pass
-  `--db` for any SQLite store with that shape, or fall back to the scratch sweep (`review`).
+- **Three harnesses, unevenly rich.** OpenCode's SQLite DB (`session_part` tool rows: `write`, `edit`,
+  and shell commands that redirect a heredoc into a `.py`/`.sh`) is the rich source. Codex
+  (`~/.codex/sessions/**/rollout-*.jsonl`) and Claude Code (`~/.claude/projects/**`) are read too, but
+  their transcripts carry far fewer tool records, so their yield is thin and best-effort. Credentials,
+  browser/VM state, and other people's vendored source under those roots are denied by name and never
+  surfaced. Because the formats are vendor-versioned, a probe that stops finding tool records is a schema
+  change (handle as `NO SAMPLE`), never a claim the agent wrote nothing. For any other SQLite store pass
+  `--db`; for anything else fall back to the scratch sweep (`review`).
 - **The DB knows what was written, not what is general.** Without `--llm`, seed prints a triage prompt
   and draft `add` lines with `<FILL …>` holes for a model to fill; with `--llm`, the model's `what`/`when`
   lines are shown as suggestions and **still never written**. Seeding is a gate, not an autocommit.

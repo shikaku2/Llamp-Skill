@@ -86,8 +86,11 @@ failing probe is the real safety net.
   anything that already exists; `--link-bins` puts one more symlink — in `--path-dir`, default
   `~/.local/bin` — behind each IN-LANE bin, so the commands are invocable without the lane owning a
   copy. Run `install --dry-run` first.
-- **`seed`** bootstraps a machine that has already been used: it reads the harness session DB for every
+- **`seed`** bootstraps a machine that has already been used: it reads the harness session store for every
   script the model ever wrote, ranked by derivation cost, and marks each `NEW` or `UPDATE <existing>`.
+  `--harness {opencode,codex,claude,all}` picks the store (OpenCode's SQLite DB is rich; Codex
+  `~/.codex/sessions` and Claude Code `~/.claude/projects` carry fewer tool records, so their yield is
+  thin and best-effort, and credentials / browser-VM state / vendored source under those roots are denied).
   The DB knows what was *written*, not what is *general* — so seed hands the judgement over (a triage
   prompt, or `--llm '<cmd>'` with candidates on stdin) and never writes the index itself.
 - **`recover <path>`** rebuilds a script the scratch clock deleted: the DB keeps every `write` content
