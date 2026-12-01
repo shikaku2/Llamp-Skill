@@ -571,6 +571,13 @@ export default Plugin.define({
               <text fg={context.theme.text.base} selectable={false}>
                 {`— llamps (${es.length}, ${measured} measured) —`}
               </text>
+              {/* A compact legend so an UNPROBED row teaches its own fix (the SKILL is the long
+                  form; this line is the at-a-glance one, shown only when something is unprobed). */}
+              {es.some((e: any) => e.state === "NO PROBE" || e.tier === "unreviewed" || e.tier === "attested") ? (
+                <text fg={context.theme.text.faint} selectable={false}>
+                  {"  UNPROBED: add a probe (0 ok/1 stale/2 no-sample) then --tier measured, or retire if machine-specific"}
+                </text>
+              ) : null}
               {es.map((e: any) => (
                 <box
                   key={"e" + e.name}

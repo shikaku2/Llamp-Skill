@@ -318,6 +318,54 @@ class TestProbeRunsAbsolute(unittest.TestCase):
                         "the selftest line must stay relative (no baked-in machine path)")
 
 
+class TestProbeExitContract(unittest.TestCase):
+    """A probe's return code IS its claim, and the verdict surface must read each code as exactly
+    that: `0` verified -> OK, `1` the check failed -> STALE (do not trust the llamp), `2` could not
+    measure HERE (no sample / no privilege) -> NO SAMPLE, ranked like an unprobed row, NEVER as a
+    pass. This locks the contract the SKILL and every probe docstring state, so a skipped probe can
+    never be dressed up as verified and a real failure never looks 'normal'."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        (self.td / "selftests").mkdir()
+        (self.td / "prog.py").write_text("# p\n", encoding="utf-8")
+        self.probe = self.td / "selftests" / "probe.py"
+        self.idx = self.td / "llamp.md"
+
+    def _index_with_probe(self):
+        self.idx.write_text(
+            "# i\n\n<!-- m -->\n\n### p\n- what: w\n- when: e\n"
+            f"- bin: {self.td / 'prog.py'}\n- selftest: selftests/probe.py\n"
+            "- tier: measured\n- updated: 2026-01-01T00:00:00\n", encoding="utf-8")
+
+    def _run(self):
+        r = run_cli("--index", str(self.idx), "selftest", "p", "--json")
+        rows = json.loads(r.stdout)
+        return rows[0]["state"], r.returncode
+
+    def test_probe_exiting_zero_is_OK(self):
+        self._index_with_probe()
+        self.probe.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        state, _ = self._run()
+        self.assertEqual(state, "OK")
+
+    def test_probe_exiting_one_is_STALE(self):
+        self._index_with_probe()
+        self.probe.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+        state, rc = self._run()
+        self.assertEqual(state, "STALE")
+        self.assertEqual(rc, 1, "selftest exits 1 so a failing probe is visible to CI")
+
+    def test_probe_exiting_two_is_NO_SAMPLE_not_a_pass(self):
+        self._index_with_probe()
+        self.probe.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
+        state, rc = self._run()
+        self.assertEqual(state, "NO SAMPLE")
+        self.assertNotEqual(state, "OK", "a probe that could not run here is NEVER a pass")
+
+
 class TestInstallMirrorsBins(unittest.TestCase):
     """`install` must symlink EVERY in-lane bin program into the lane, not just llamp-index.
     An IN-LANE entry (`bin: bin/<name>`) resolves under `<lane>/bin/`; a peer who only gets

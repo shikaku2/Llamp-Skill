@@ -51,13 +51,14 @@ One `### name` section, one field per line. Keep the field names exactly:
    and `ksmprofit.py` are tracked in the lane (`~/.local/bin/gguf-sections` and `~/ksmprofit.py` are
    symlinks into it), while the five `cpt-lora-dpo-trainer/scripts/*` entries point at that repo, which
    owns their fixes.
-3. **Probe before trusting.** A `selftest` runs the bin on a real sample and reports its own exit
-   code: **0** verified; **1** FAILED, shown as `STALE` — do not use that llamp until the bin or its
-   probe is fixed, since drift (a moved path, a renumbered enum, a broken build) is normal and the
-   probe is what makes it visible; **2** COULD NOT MEASURE *HERE*, shown as `NO SAMPLE` — no sample
-   file or no privilege, a fact about the machine and not about the bin: go get the sample
-   (`LLAMP_GGUF_SAMPLE=<path>`, `LLAMP_GGUF_ROOTS=…`) instead of demoting a working tool.
-   An entry with no probe has a tier that is a claim, not a measurement.
+3. **Probe before trusting.** A `selftest` runs the bin on a real sample and reports its own code —
+   the one **Exit contract** every probe obeys: **0** verified; **1** FAILED, shown as `STALE` — do not
+   use that llamp until the bin or its probe is fixed, since drift (a moved path, a renumbered enum,
+   a broken build) is normal and the probe is what makes it visible; **2** COULD NOT MEASURE *HERE*,
+   shown as `NO SAMPLE` — no sample file or no privilege, a fact about the machine and not about the bin:
+   go get the sample (`LLAMP_GGUF_SAMPLE=<path>`, `LLAMP_GGUF_ROOTS=…`) instead of demoting a working tool.
+   An entry with no probe has a tier that is a claim, not a measurement. (This contract is *not* restated
+   in the approve-time section below — read it once here.)
 4. **A probe may BE the unit suite.** When the program is Python, `selftests/<name>.py` can run
    `tests/` and print the one line `selftest` expects: ONE implementation, two readers, so the
    sidebar's "measured" count and `unittest-parallel -s . -t . -p 'test_*.py'` in a terminal
@@ -103,6 +104,29 @@ failing probe is the real safety net.
   a bash draft of `ksmprofit.sh` surfaced after the `ksm-profit` llamp was registered minutes
   later). A namesake NEWER than the registration is `UPDATE` — a real extend candidate.
 
+## Choosing an llamp: two judgement passes at approve time
+
+The sweep surfaces every script the model ever wrote; it cannot know which deserve the index. Both
+judgements are human/LLM, made at the `approve` prompt — the CLI never makes them for you.
+
+1. **Is it an llamp at all?** An llamp is a *durable, reusable pointer*, not a one-off run. Deny it
+   (pending `deny`, or `retire --name` on one already indexed — both leave a tombstone so the sweep
+   will not re-offer it) when the default behaviour hardcodes THIS box's paths (`/mnt/…`, `/workspace-global/…`,
+   a pinned model pack); when it MUTATES or EXPORTS on any argument (measured: `export_adapter_gguf.sh
+   --help` ran a full 26B LoRA->GGUF conversion, because none of these tools treat `--help` as a stop
+   flag); or when there is no second likely caller. A `~/…` tilde default is fine — an absolute
+   machine path in the *run* path is not. `cpt-lint`/`pod-exec`/`mine-st-logs` (the latter two "hits"
+   are docstring examples) pass this gate; the export runner did not, and was retired.
+2. **Probe it to `measured`** — only for entries that pass the gate. Declare `- selftest: selftests/<name>.py`.
+   A probe resolves its OWN bin (env override -> PATH -> the entry's tilde default), because `selftest`
+   runs it as a bare subprocess and never passes the bin path in; it must obey the **Exit contract** in
+   rule 3 above (do not restate it). A probe MAY be a minimal well-formed check — compile the source
+   in-memory, `bash -n`, or a `--help` that stops — *when running the tool has side effects*: the honest
+   claim is then "present and well-formed here today," and the probe's docstring must state that boundary
+   (it never dresses a presence check up as a computed answer). Then raise it deliberately once the probe
+   passes: `llamp-index update --name <name> --selftest … --tier measured`. **A passing probe alone does
+   NOT raise the tier** — the raise is the human act.
+
 ## The human surface (optional TUI plugin)
 
 `opencode/llamp-review/tui.tsx` puts the lane in the TUI sidebar — `LLAMP 27 skills · 6 llamps
@@ -116,8 +140,14 @@ whether the file survives; it never un-denies). It never edits `llamp.md`: each 
 approve|deny N`, the same gate you would type. It can also run probes — `llamp-index selftest
 --json` is deterministic fixtures with zero model calls, 0.22 s for six entries — which is what lets
 the sidebar say "6 llamps, **1** measured" honestly. Verdicts cache for 20 s while `llamp.md` is
-unchanged and re-run after any approve. An entry with no probe renders `NO PROBE`: its tier is a
-claim, and the UI refuses to dress a claim up as a measurement. The sweep NEVER runs while a
+unchanged and re-run after any approve. The CLI's machine states (OK / NO PROBE / STALE / BROKEN /
+NO SAMPLE) stay in `--json`; the panel re-labels them and lets COLOUR say *act on this* vs *fine as is*:
+**PROBE OK** (green, a probe passed here) / **UNPROBED** (amber — the entry declared no probe, NORMAL
+for an `attested` tool, never a fault; raise it to `measured` with a probe per rule 3) / **NO SAMPLE**
+(amber — a probe exists but this machine could not run it; go get the sample) / **BROKEN** and **STALE**
+(red — the only real faults). The tier column is coloured too: green for `measured`/`closed-form`, a calm
+MUTED for `attested`, FAINT for `unreviewed`. The UI refuses to dress a claim up as a measurement. The
+sweep NEVER runs while a
 turn is in flight (`session.execution.started` sets a busy flag; the idle gate needs 3 minutes
 of quiet), because a script written earlier in the same task is a draft, not a candidate.
 

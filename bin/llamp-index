@@ -452,7 +452,7 @@ def cmd_selftest(a) -> int:
             continue
         probe = e.get("selftest") or ""
         if not probe or probe == "-":
-            found("NO PROBE", e, "no selftest declared \u2013 its tier is a claim, not a measurement")
+            found("NO PROBE", e, "no selftest declared – its tier is a claim, not a measurement: add a probe (`selftest:`, exit 0 ok / 1 stale / 2 no-sample; a compile or `bash -n` well-formed check is fine for a side-effecting tool) then raise with `--tier measured`, or RETIRE it if it is a machine-specific one-off rather than a portable llamp")
             continue
         pst, pres = _probe(probe, a.index)
         if not good(pst):

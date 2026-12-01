@@ -166,10 +166,14 @@ fixtures with **zero model calls**, measured 0.55 s for this 7-entry index (two 
 running against a real 37 MiB GGUF), so the sidebar can honestly say "7 llamps, **2** measured"
 instead of "7 llamps". Verdicts are cached 20 s while `llamp.md` is
 unchanged and re-run after any approve, so the numbers on screen belong to the index on screen.
-Two states mean "unverified", and the UI refuses to dress either one up as a measurement: `NO PROBE`
-(the entry never declared one, so its tier is a claim) and `NO SAMPLE` (a probe that exits **2**: it
-could not measure *here* — no sample file, no privilege — which says nothing about the bin). Sorted
-attention-first: `BROKEN`/`STALE`, then `NO SAMPLE`/`NO PROBE`, then `OK`.
+Two panel states mean "unverified", and the UI refuses to dress either up as a measurement: `UNPROBED`
+(amber — the entry never declared a probe, so its tier is a claim; the CLI's `--json` still calls this
+`NO PROBE`) and `NO SAMPLE` (amber — a probe exists but exits **2**: it could not measure *here* — no
+sample file, no privilege — which says nothing about the bin). The CLI's machine states (`OK`/`NO PROBE`/`NO
+SAMPLE`/`STALE`/`BROKEN`) stay in `--json`; the panel only re-labels and colours them: `NO PROBE`→`UNPROBED`
+and `OK`→`PROBE OK`, green for `PROBE OK` and the `measured`/`closed-form` tiers, amber for `UNPROBED`/`NO
+SAMPLE`, red only for real faults `BROKEN`/`STALE`. Sorted attention-first: `BROKEN`/`STALE`, then `NO
+SAMPLE`/`UNPROBED`, then `PROBE OK`.
 
 Four rules that only matter once you use this for a week, all regression-tested in
 `selftests/llamp-index.py`:

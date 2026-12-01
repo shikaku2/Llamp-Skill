@@ -55,43 +55,48 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - what: mines (prompt -> response) SFT pairs from the SillyTavern request journals, read-only source
 - when: building or refreshing an SFT/CPT corpus from chat journals; before writing another journal parser
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/mine_st_logs.py
-- tier: attested
+- selftest: selftests/mine-st-logs.py
+- tier: measured
 - notes: family: scripts/build_mix.py assembles the file this mines - the pair is the corpus pipeline, extend one before forking either
-- updated: 2026-11-30T16:23:18
+- updated: 2026-11-30T22:37:21
 - bin-external: true
+
+
 
 ### train-cost-model
 - what: cost model for a training rerun: FLOPs, wall hours and dollars from tokens x params x steps
 - when: before starting or re-pricing a training run, to decide whether it is worth its bill
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/train_cost_model.py
-- tier: attested
-- updated: 2026-11-30T16:23:18
+- selftest: selftests/train-cost-model.py
+- tier: measured
+- updated: 2026-11-30T22:37:21
 - bin-external: true
+
+
 
 ### cpt-lint
 - what: lints cpt.txt before it becomes a CPT corpus: every token of every row is trained, so a stray header or blank row becomes a label
 - when: any CPT corpus edit; before a CPT run reaches its first billed step
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/cpt_lint.py
-- tier: attested
-- updated: 2026-11-30T16:23:18
+- selftest: selftests/cpt-lint.py
+- tier: measured
+- updated: 2026-11-30T22:37:21
 - bin-external: true
+
+
 
 ### pod-exec
 - what: one RunPod REST v2 POST /v2/pods/{id}/exec call with the retries the API needs on 502/503/504
 - when: driving a pod from a script, when an API-only workflow replaces SSH
 - bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/pod_exec.py
-- tier: attested
-- updated: 2026-11-30T16:23:18
+- selftest: selftests/pod-exec.py
+- tier: measured
+- updated: 2026-11-30T22:37:21
 - bin-external: true
 
-### export-adapter-gguf
-- what: exports a pod-pulled PEFT adapter directory as a GGUF LoRA with pod-local paths scrubbed from metadata, then verifies with gguf-sections
-- when: any turn-this-adapter-into-a-GGUF step
-- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/export_adapter_gguf.sh
-- tier: attested
-- notes: pairs with llamp gguf-sections for the identity check; anchor is (n_tensors, payload region), never file size
-- updated: 2026-11-30T16:23:18
-- bin-external: true
+
+
+
 
 ### ksm-profit
 - what: KSM profit accountant: per-family kernel same-page-merging totals - pids deduped, merging pages, profit bytes credited away, RSS, and the light% ceiling on how much an RSS read is lying; families folded by executable directory, PATH dirs never folded

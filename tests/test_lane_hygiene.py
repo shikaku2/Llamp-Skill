@@ -158,6 +158,24 @@ class TestCheckRouting(unittest.TestCase):
         self.assertIn("NO LLAMP APPLICABLE", r.stdout)
 
 
+class TestTeachesTheFix(unittest.TestCase):
+    """The lane must DOCUMENT, in files a peer (and the reviewing LLM) read, HOW to get out of an
+    UNPROBED row: both exits named - probe it to `measured`, or retire a machine-specific one-off.
+    Guards the guidance against silently drifting back to a bare verdict with no recipe."""
+
+    def test_skill_names_both_exits_and_the_probe_contract(self):
+        skill = (LANE / "SKILL.md").read_text(encoding="utf-8")
+        for token in ("Is it an llamp at all?", "Exit contract", "NO SAMPLE", "STALE",
+                      "well-formed", "tombstone", "retire", "--tier measured"):
+            self.assertIn(token, skill, f"SKILL.md must teach {token!r}")
+
+    def test_the_cli_no_probe_detail_names_the_action(self):
+        cli = (LANE / "bin" / "llamp-index").read_text(encoding="utf-8")
+        line = next(l for l in cli.splitlines() if 'found("NO PROBE"' in l)
+        for token in ("no-sample", "--tier measured", "RETIRE", "machine-specific"):
+            self.assertIn(token, line, f"the NO PROBE detail must suggest {token!r}")
+
+
 class TestTestLayout(unittest.TestCase):
     """The layout `unittest-parallel -s . -t . -p 'test_*.py'` needs: a package, and modules
     discovery can import package-qualified."""
