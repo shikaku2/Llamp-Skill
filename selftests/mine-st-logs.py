@@ -1,35 +1,43 @@
 #!/usr/bin/env python3
 """Selftest for the external llamp `mine-st-logs` (cpt-lora-dpo-trainer/scripts/mine_st_logs.py).
 
-WHY this probe never RUNS the tool: several of these training scripts MUTATE or EXPORT on ANY
-argument - `export_adapter_gguf.sh --help` (measured) ran a full 26B LoRA->GGUF conversion,
-because none of them treat `--help` as a stop flag. A probe must never do the tool's real work,
-so it proves only what it safely can: that the program is PRESENT here today and is SYNTACTICALLY
-LOADABLE (the source compiles). That is the honest `measured` claim for a side-effecting tool,
-not a claim that it computed the right answer.
+A real run READS the ST logs and WRITES mined SFT files, so the probe never invokes that path.
+But `--help` is SAFE: main() raises argparse SystemExit before any read or write (no module-level
+work, confirmed), so it needs no logs dir and writes nothing. The probe therefore asserts the
+DOCUMENTED flag surface is intact - if a flag is renamed or dropped, that is drift -> STALE, which is
+what a `measured` tier exists to catch.
 
-Resolves its OWN bin (the CLI runs a probe as a standalone subprocess; the bin path is never passed
-in): env override MINE_ST_LOGS -> PATH (via `llamp-index install --link-bins`) -> the entry's
-tilde default. A tilde default is clone-portable (no machine name baked in).
+BOUNDARY: proves the tool is PRESENT here today, IMPORTS CLEAN, and still offers its mining flags.
+It does NOT claim it mined any logs correctly (that needs the logs + would write files).
 
-Exit codes: 0 present+compiles | 1 STALE (the file no longer compiles - it changed to a broken
-state, do not trust the tier) | 2 NO SAMPLE (the tool is not on this machine at all - skipped
-loudly, a pass is NEVER claimed for a probe that did not run).
+Resolves its OWN bin (the CLI runs a probe as a bare subprocess, never passes the bin path in): env
+MINE_ST_LOGS -> PATH -> the entry's tilde default (no machine name baked in). Exit codes: 0 present+
+surface | 1 STALE (won't print usage, or a flag vanished) | 2 NO SAMPLE (the tool is absent here).
 """
 import os
 import shutil
+import subprocess
 import sys
 
 DEFAULT = os.path.expanduser("~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/mine_st_logs.py")
 TOOL = os.environ.get("MINE_ST_LOGS") or shutil.which("mine_st_logs.py") or DEFAULT
+SURFACE = ("--logs-dir", "--out-dir", "--since", "--keep-history", "--pending")
 
 if not os.path.isfile(TOOL):
     print(f"NO SAMPLE: {TOOL} is not present on this machine - nothing to measure, not claiming a pass")
     raise SystemExit(2)
-src = open(TOOL, encoding="utf-8", errors="ignore").read()
 try:
-    compile(src, TOOL, "exec")
-except SyntaxError as exc:
-    print(f"STALE: {TOOL} no longer compiles: {exc}")
+    r = subprocess.run([sys.executable, TOOL, "--help"], capture_output=True, text=True, timeout=60)
+except Exception as exc:
+    print(f"STALE: could not run {TOOL} --help: {type(exc).__name__}")
     raise SystemExit(1)
-print(f"OK: {TOOL} compiles clean - present and well-formed here (no side effects executed)")
+if r.returncode != 0:
+    tail = " | ".join(l.strip() for l in (r.stderr + r.stdout).splitlines()[-3:])
+    print(f"STALE: {TOOL} --help exited {r.returncode}: {tail}")
+    raise SystemExit(1)
+help_text = r.stdout + r.stderr
+missing = [f for f in SURFACE if f not in help_text]
+if missing:
+    print(f"STALE: {TOOL} help no longer lists flags: {', '.join(missing)}")
+    raise SystemExit(1)
+print(f"OK: {TOOL} imports clean and keeps its mining surface ({', '.join(SURFACE)}) - no logs read, nothing written")
