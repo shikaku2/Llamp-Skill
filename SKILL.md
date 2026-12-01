@@ -58,10 +58,16 @@ One `### name` section, one field per line. Keep the field names exactly:
    file or no privilege, a fact about the machine and not about the bin: go get the sample
    (`LLAMP_GGUF_SAMPLE=<path>`, `LLAMP_GGUF_ROOTS=…`) instead of demoting a working tool.
    An entry with no probe has a tier that is a claim, not a measurement.
-4. **Portability first: stdlib-only, no runtime.** An llamp is markdown plus an existing program. If
+4. **A probe may BE the unit suite.** When the program is Python, `selftests/<name>.py` can run
+   `tests/` and print the one line `selftest` expects: ONE implementation, two readers, so the
+   sidebar's "measured" count and `unittest-parallel -s . -t . -p 'test_*.py'` in a terminal
+   cannot disagree about what "this llamp works" means. Test the lane against ITSELF too —
+   `tests/test_lane_hygiene.py` asserts no personal paths in public files, every entry's `bin`
+   and `selftest` resolve, and a task sentence still routes to the right entry.
+5. **Portability first: stdlib-only, no runtime.** An llamp is markdown plus an existing program. If
    a program needs an environment, its launcher names the interpreter by absolute path
    (`venvs/<name>/bin/python`), the **lock** travels and the venv never does — see `venvs/README.md`.
-5. **Tiers:** `unreviewed` (swept out of scratch, a machine registered it at your click) →
+6. **Tiers:** `unreviewed` (swept out of scratch, a machine registered it at your click) →
    `self-only` (used once, by me) → `measured` (its selftest passes today) →
    `closed-form` (the rule is stated, inputs and units pinned). Widening a bin's parameters is a
    version bump; so is changing its `env:`, and both need a probe run before the entry is trusted again.

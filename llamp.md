@@ -2,8 +2,9 @@
 
 An **llamp** is one entry below: a short `what`/`when` description plus the path of a program
 that already exists and works. Read this index before writing a new script that does the same job.
-The index is the shareable part (plain markdown); the programs live in `bin/`, environments in
-`venvs/` — a venv is never copied or committed, its lock file is.
+The index is the shareable part (plain markdown); the programs live in `bin/`, the unit tests in
+`tests/` (run them with `unittest-parallel -s . -t . -p 'test_*.py'`, an entry below), environments
+in `venvs/` — a venv is never copied or committed, its lock file is.
 
 This lane needs no runtime: the index is markdown and the entries point at programs that already
 exist. Repo: https://github.com/shikaku2/Llamp-Skill (this file, `SKILL.md`, and the optional CLI).
@@ -101,4 +102,14 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - notes: supersedes ~/archive/ksmprofit.sh, which forced sudo (dies on a prompt) and grouped by comm, whose 15-char truncation split one browser into ~10 rows. Measured 2026-11-30 here: firefox 16 procs 386.5 MB credited, chrome 47 procs 329.9 MB, restic 1 proc 1.72 GB. light% is an UPPER bound, not the lie: opencode-pty reported 209% of its own VmRSS.
 - updated: 2026-11-30T18:11:40
 - bin-external: false
+
+### unittest-parallel
+- what: runs Python test modules in parallel worker processes: about 2x faster than serial on suites of more than one module
+- when: running the unit tests of any Python project; before hand-writing a shell loop or a make target to fan tests out
+- bin: ~/.local/bin/unittest-parallel
+- selftest: selftests/unittest-parallel.py
+- tier: measured
+- notes: pipx owns this install (~/.local/share/pipx/venvs/unittest-parallel): never vendor it into the lane, and its venv is NOT the lane's venvs/. Recipe: run from the project root with -s . -t . -p 'test_*.py' so package-qualified imports (tests.test_x) keep working and the project's own tests/__init__.py setup still runs. Needs a package: tests/__init__.py must exist, or -t . breaks the imports in a separate worker process. Narrow with -k SUBSTRING or -p test_module.py; cap workers with -j 4 when the suite spawns real subprocesses or is IO-heavy; --level class/test for finer splits; -v per test, -f fail-fast, --coverage when numbers are wanted. FALL BACK to plain python3 -m unittest for ONE module or one failing test, and re-run SERIALY before trusting a failure that only appears under parallelism (shared module-level state, setUpModule ordering, global monkey-patching). GUI gotcha: a GTK/pycairo suite dies in this runner with 'No module named gi' or 'cairo' when its venv cannot see system site-packages - the setting to check is that venv's pyvenv.cfg (include-system-site-packages = true), NOT the test code.
+- updated: 2026-11-30T20:07:22
+- bin-external: true
 

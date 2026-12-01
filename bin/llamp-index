@@ -29,7 +29,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent          # .../.agents/llamp
 DEFAULT_INDEX = HERE / "llamp.md"
-BIN_DIR = HERE / "bin"
 VENV_DIR = HERE / "venvs"
 
 FIELDS = ("what", "when", "bin", "env", "selftest", "tier", "notes", "updated", "bin-external")
@@ -171,6 +170,32 @@ def cmd_check(a) -> int:
     return 0
 
 
+def display_path(original: str, resolved: str, index_file: str = "") -> str:
+    """What to WRITE into the index for a bin or selftest path.
+
+    A public index is cloned by people whose homes are elsewhere, so a path typed RELATIVE
+    (the lane owns the source) or with `~` (installed under a home the lane does not own) keeps
+    THAT spelling: the CLI resolves both forms identically, and only the third form - a real
+    absolute path - is stored as given. Measured: an entry added from `~/...` was written back
+    as the expanded `/home/<user>/...`, which is exactly the leak this function exists to stop.
+    """
+    o = (original or "").strip()
+    if o.startswith("~") or not os.path.isabs(os.path.expanduser(o)):
+        return o
+    return str(resolved)
+
+
+def bin_dir_of(index_file: str) -> Path:
+    """The `bin/` dir OF THE INDEX BEING EDITED, never of the CLI's own checkout.
+
+    `--index` may point at a clone or a peer's lane elsewhere on the box, and "is this bin IN
+    THE LANE?" is a question about THAT index. Hardcoding the CLI's dir (measured: `add --bin
+    bin/x` against a foreign index wrote `bin: bin/x` AND `bin-external: true`) produces a pair
+    that contradicts itself, and a clone's entries then resolve as if the lane did not own them.
+    """
+    return Path(index_file).resolve().parent / "bin"
+
+
 def abs_path(value: str, index_file: str = "") -> Path:
     """An entry may record a path RELATIVE to the INDEX, which is what makes the public
     checkout self-contained: `bin: bin/gguf-sections` resolves inside whoever cloned the lane,
@@ -272,10 +297,11 @@ def cmd_add(a) -> int:
     if st == "ok-interp":
         print(f"note: bin is not executable, registered as an interpreter-run script: {resolved}\n"
               f"      run it as: python3 {resolved}   (or chmod +x it; the note is why it is not a command)")
-    entry = {"name": a.name, "what": a.what, "when": a.when, "bin": str(resolved),
+    entry = {"name": a.name, "what": a.what, "when": a.when,
+             "bin": display_path(a.bin, str(resolved), str(path)),
              "tier": a.tier or "self-only",
              "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    inside = abs_path(resolved, str(path)).resolve().is_relative_to(BIN_DIR.resolve())
+    inside = abs_path(resolved, str(path)).resolve().is_relative_to(bin_dir_of(str(path)))
     if not inside:
         entry["bin-external"] = "true"
         print(f"note: registered IN PLACE, not copied: {resolved}\n"
@@ -313,9 +339,9 @@ def cmd_update(a) -> int:
         if not good(st):
             print(f"REFUSE: bin is {st} ({resolved})")
             return 1
-        target["bin"] = str(resolved)
-        target["bin-external"] = "true" if not abs_path(resolved, str(path)).resolve().is_relative_to(
-            BIN_DIR.resolve()) else "false"
+        target["bin"] = display_path(a.bin, str(resolved), str(path))
+        target["bin-external"] = ("true" if not abs_path(resolved, str(path)).resolve()
+                                   .is_relative_to(bin_dir_of(str(path))) else "false")
         changed.append("bin")
         if st == "ok-interp":
             print(f"note: bin is not executable \\u2013 launch it with its interpreter, not as a command")
@@ -498,13 +524,20 @@ def cmd_install(a) -> int:
              (lane / "llamp.md", repo / "llamp.md"),
              (lane / "bin" / "llamp-index", repo / "bin" / "llamp-index"),
              (lane / "venvs" / "README.md", repo / "venvs" / "README.md")]
-    # probes are linked one file at a time: a directory link would have to be replaced
-    # destructively when a machine already has its own selftests dir, and file links cost nothing
-    # Only the probes themselves: a run's __pycache__ or a stray .pyc is not part of the lane.
-    for probe in sorted((repo / "selftests").glob("*")):
-        if probe.is_dir() or probe.name.startswith((".", "_")) or probe.suffix in (".pyc", ".pyo"):
+    # probes AND unit tests are linked one file at a time: a directory link would have to be
+    # replaced destructively on a machine that already has its own selftests/ or tests/ dir, and
+    # file links cost nothing. Only the lane's own files: a run's __pycache__ or a stray .pyc
+    # is not part of the lane. The package marker (tests/__init__.py) and the shared harness
+    # (tests/_battery.py) ARE part of it: without them a parallel test runner cannot keep the
+    # package-qualified imports working, which is exactly the recipe the lane indexes.
+    for sub in ("selftests", "tests"):
+        d = repo / sub
+        if not d.is_dir():
             continue
-        links.append((lane / "selftests" / probe.name, probe))
+        for f in sorted(d.glob("*")):
+            if f.is_dir() or f.suffix in (".pyc", ".pyo"):
+                continue
+            links.append((lane / sub / f.name, f))
 
     # venvs first: it must be a REAL directory (environments never travel), and the README link
     # below would otherwise create it as a side effect of mkdir -p
@@ -1129,9 +1162,9 @@ def cmd_pending(a) -> int:
             return 1
         entry = {"name": name, "what": row["doc"] or f"(undocumented: {row['stem']})",
                  "when": f"seen in scratch ({row['path']}) \u2013 refine: which task family needs it",
-                 "bin": str(resolved), "tier": "unreviewed",
+                 "bin": display_path(row["path"], str(resolved), a.index), "tier": "unreviewed",
                  "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        if not abs_path(resolved, a.index).resolve().is_relative_to(BIN_DIR.resolve()):
+        if not abs_path(resolved, a.index).resolve().is_relative_to(bin_dir_of(a.index)):
             entry["bin-external"] = "true"
         _append_entry(Path(a.index), entry)
         store["candidates"] = [c for c in cands if c.get("i") != int(n)]

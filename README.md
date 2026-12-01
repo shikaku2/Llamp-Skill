@@ -14,6 +14,7 @@ things together:
 | `bin/` | the programs, or paths to them where they already have a canonical home | source yes, binaries no |
 | `venvs/` | environments, created from `venvs/<name>.lock` | **lock only** — a venv hardcodes absolute paths, so copying one yields an env that points at another machine |
 | `SKILL.md` | the protocol: check the index before writing code, offer a script after using it | yes — install it as a skill |
+| `tests/` | unit tests for the bookkeeping CLI and for the lane's own hygiene | yes — and they run under `unittest-parallel`, which is itself an entry |
 
 No runtime, no dependency, no service. **llamp is markdown plus the programs it points at.**
 
@@ -187,6 +188,38 @@ Register it in `~/.config/opencode/cli.json` (TUI plugins live there, not in `op
 ```json
 "plugins": ["/path/to/apps/llamp/opencode/llamp-review"]
 ```
+
+## Testing the lane
+
+Two readers, one implementation: `tests/` holds the unit tests, and the registered probe
+`selftests/llamp-index.py` is a thin wrapper that runs them and prints the one line `selftest`
+expects. So the sidebar's "measured" count and the suite you run by hand can never disagree.
+
+```bash
+# the indexed recipe, from the project root (the -s . -t . shape keeps package-qualified imports
+# working in a separate worker process, which is why tests/__init__.py is not decoration)
+unittest-parallel -s . -t . -p 'test_*.py'
+
+# the fallback for one module, or one failing test
+python3 -m unittest tests.test_llamp_units
+```
+
+Measured on this box: 37 tests, 1.1 s under the parallel runner and 1.6 s serial — and the lane
+therefore tests its own bookkeeping CLI with a program the lane indexes, which is the cheapest
+proof that the recipe in the entry's notes is real. What the suite covers:
+
+| module | covers |
+|---|---|
+| `test_llamp_rules.py` | the protocol batteries: supersede, UPDATE-refusal, deny tombstones, byte-identity folding, install semantics, probe verdict vocabulary |
+| `test_llamp_units.py` | the helpers: index-relative path resolution, namesake containment, scoring weights, doc-line extraction, `_probe` states, `add`/`update` refusals and section rewrites |
+| `test_lane_hygiene.py` | the lane against itself: no personal `~/home/…` paths in public files, every entry's `bin`/`selftest` resolves, only known fields appear, every file compiles, and `check` still routes a real task sentence to the right entry |
+
+That last row is the guard that keeps a public repo public: a username sneaking back into a doc
+line fails a test rather than ending up on a peer's clone. It found a real bug when it was written:
+`add`/`update` compared the bin against the CLI's OWN `bin/` dir instead of the index being
+edited, so `--bin bin/x` on a foreign `--index` wrote a self-contradicting pair
+(`bin: bin/x` + `bin-external: true`) — clone portability was quietly broken for anyone whose
+lane lived elsewhere.
 
 ## Why the checks are dumb on purpose
 

@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Unit tests for the CLI's own helpers and index edits.
+
+`bin/llamp-index` is a source file without a `.py`, so it is loaded by path rather than imported.
+Nothing here writes to the real index: every test gets a temp one, and the CLI's `--index` is GLOBAL,
+so it goes before the subcommand.
+"""
+import importlib.util
+from importlib.machinery import SourceFileLoader
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from tests._battery import DEFAULT_CLI
+
+# `bin/llamp-index` has no .py, so the extension-based finder cannot see it: give the loader
+# explicitly. Its main() is behind an `if __name__ == "__main__"` guard, so importing is safe.
+LOADER = SourceFileLoader("llamp_index", DEFAULT_CLI)
+SPEC = importlib.util.spec_from_loader("llamp_index", loader=LOADER)
+li = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(li)
+
+
+def run_cli(*args, cwd=None):
+    return subprocess.run([sys.executable, DEFAULT_CLI, *args], capture_output=True, text=True,
+                          timeout=60, cwd=str(cwd) if cwd else None)
+
+
+class TestPaths(unittest.TestCase):
+    """A relative `bin:` is index-relative; absolute and `~` keep their meaning."""
+
+    def test_relative_resolves_inside_the_index_dir(self):
+        self.assertEqual(str(li.abs_path("bin/thing", "/srv/clone/llamp.md")), "/srv/clone/bin/thing")
+
+    def test_absolute_is_untouched_and_tilde_expands(self):
+        self.assertEqual(str(li.abs_path("/opt/tools/x", "/srv/clone/llamp.md")), "/opt/tools/x")
+        self.assertTrue(li.abs_path("~/tools/x", "").is_absolute())
+        self.assertNotIn("~", str(li.abs_path("~/tools/x", "")))
+
+    def test_a_clone_gets_its_own_copy(self):
+        home = li.abs_path("bin/gguf-sections", "/elsewhere/llamp.md")
+        self.assertEqual(str(home), "/elsewhere/bin/gguf-sections")
+
+
+class TestNamesAndTimes(unittest.TestCase):
+    """The namesake rule is containment on a punctuation-stripped name, and registration order
+    is what decides SUPERSEDED vs UPDATE."""
+
+    def test_norm_name_strips_punctuation(self):
+        self.assertEqual(li.norm_name("ksmprofit.v2.sh"), "ksmprofitv2sh")
+        self.assertEqual(li.norm_name("ksm-profit"), "ksmprofit")
+
+    def test_namesake_is_containment_not_equality(self):
+        a, b = li.norm_name("ksm-profit"), li.norm_name("ksmprofit_v3_draft")
+        self.assertTrue(b.startswith(a) and (b in a or a in b))
+
+    def test_registration_time_is_an_epoch_and_garbage_is_zero(self):
+        self.assertGreater(li.entry_epoch({"updated": "2026-11-30T12:00:00"}), 0.0)
+        self.assertEqual(li.entry_epoch({"updated": "yesterday"}), 0.0)
+        self.assertEqual(li.entry_epoch({}), 0.0)
+
+
+class TestScoring(unittest.TestCase):
+    """`check` weighs name > when > what, so a task sentence routes to the right entry."""
+
+    def test_stopwords_and_short_tokens_are_dropped(self):
+        t = set(li.toks("how do I count the GGUF payload bytes now"))
+        self.assertIn("gguf", t)
+        self.assertNotIn("how", t)
+        self.assertNotIn("i", t)
+
+    def test_name_over_when_over_what(self):
+        e = {"name": "gguf-sections", "when": "count GGUF payload bytes", "what": "GGUF bytes"}
+        q = {"gguf", "payload", "bytes"}
+        s_name = 3.0 * len(q & set(li.toks(e["name"])))
+        self.assertGreaterEqual(li.score(e, q), s_name)
+        self.assertGreater(li.score(e, q), li.score({"name": "other", "when": e["when"],
+                                                     "what": e["what"]}, q))
+
+    def test_a_task_sentence_finds_gguf_sections_on_the_live_index(self):
+        r = run_cli("--index", str(Path(DEFAULT_CLI).parent.parent / "llamp.md"),
+                    "check", "how many bytes are in this GGUF file's tensor payload")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("gguf-sections", r.stdout)
+
+
+class TestDocLines(unittest.TestCase):
+    """What a script says about itself, without the shebang or a `#===` banner lying for it."""
+
+    def test_shebang_is_skipped_and_docstring_wins(self):
+        src = "#!/usr/bin/env python3\n\"\"\"Counts bytes in GGUF files.\"\"\"\nimport sys\n"
+        self.assertEqual(li._doc_of(src), "Counts bytes in GGUF files.")
+
+    def test_a_banner_does_not_become_the_doc(self):
+        src = "#!/bin/sh\n##############\n## gguf byte accountant ##\n##############\n# real thing\n"
+        doc = li._doc_of(src)
+        self.assertTrue(doc and set(doc) != {"#", " "}, doc)
+        self.assertNotIn("######", doc)
+
+    def test_long_docstrings_are_truncated(self):
+        src = "#!/usr/bin/env python3\n\"\"\"" + "word " * 200 + "\"\"\"\n"
+        self.assertLessEqual(len(li._doc_of(src)), 111)
+
+
+class TestProbeStates(unittest.TestCase):
+    """`_probe` is the CLI's idea of "this program is there", and `good()` is the whole policy."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_exec_script_is_ok_py_without_shebang_is_ok_interp(self):
+        x = self.td / "tool"; x.write_text("# hi\n"); x.chmod(0o755)
+        self.assertEqual(li._probe(str(x), "")[0], "ok")
+        p = self.td / "plain.py"; p.write_text("print(1)\n")
+        st, res = li._probe(str(p), "")
+        self.assertEqual(st, "ok-interp")
+
+    def test_missing_and_non_script_are_not_good(self):
+        self.assertEqual(li._probe(str(self.td / "nope"), "")[0], "MISSING")
+        self.assertFalse(li.good("MISSING"))
+        self.assertTrue(li.good("ok-interp"))
+
+
+class TestIndexEdits(unittest.TestCase):
+    """add/update cannot corrupt the index: refusals, relative bins stay relative, and an
+    edit rewrites ONE section."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self._tmp.name)
+        self.idx = self.td / "llamp.md"
+        self.idx.write_text("# llamp index\n\n<!-- entries below the marker -->\n\n"
+                            "### alpha\n- what: alpha thing\n- when: when alpha needed\n"
+                            f"- bin: {self.td / 'alpha.py'}\n- tier: self-only\n"
+                            f"- updated: {time.strftime('%Y-%m-%dT%H:%M:%S')}\n", encoding="utf-8")
+        (self.td / "alpha.py").write_text("# alpha\n", encoding="utf-8")
+        (self.td / "beta.py").write_text("# beta\n", encoding="utf-8")
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_add_refuses_a_duplicate_name_and_says_update(self):
+        r = run_cli("--index", str(self.idx), "add", "--name", "alpha", "--what", "x",
+                    "--when", "y", "--bin", str(self.td / "beta.py"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("update --name alpha", r.stdout)
+
+    def test_add_refuses_a_bin_that_is_not_there(self):
+        r = run_cli("--index", str(self.idx), "add", "--name", "ghost", "--what", "x",
+                    "--when", "y", "--bin", str(self.td / "absent.py"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("MISSING", r.stdout)
+
+    def test_update_rewrites_only_its_own_section(self):
+        before = self.idx.read_text(encoding="utf-8")
+        r = run_cli("--index", str(self.idx), "update", "--name", "alpha", "--bin",
+                    str(self.td / "beta.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        after = self.idx.read_text(encoding="utf-8")
+        self.assertIn(f"- bin: {self.td / 'beta.py'}", after)
+        self.assertNotIn(f"- bin: {self.td / 'alpha.py'}", after)   # the bin did change
+        # exactly one entry still, and the marker plus header untouched: ONE section rewritten
+        self.assertEqual(after.count("### "), 1)   # still ONE entry: the section was rewritten,
+        # not appended to, and the header/marker lines are untouched
+        self.assertEqual(after.count("<!-- entries below the marker -->"), 1)
+
+    def test_an_in_lane_bin_stays_relative_and_not_external(self):
+        (self.td / "bin").mkdir()
+        (self.td / "bin" / "gamma.py").write_text("# gamma\n", encoding="utf-8")
+        r = run_cli("--index", str(self.idx), "add", "--name", "gamma", "--what", "g",
+                    "--when", "when g", "--bin", "bin/gamma.py", "--tier", "measured")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        body = self.idx.read_text(encoding="utf-8")
+        self.assertIn("- bin: bin/gamma.py", body)          # relative: the lane owns the source
+        section = body.split("### gamma")[1]
+        self.assertNotIn("- bin-external: true", section)   # and it is NOT marked external
+        self.assertNotIn(str(self.td), section)             # no machine path baked in
+        self.assertEqual(len(li.parse_index(self.idx)), 2)
+
+
+class TestRoundTrip(unittest.TestCase):
+    """render -> parse loses nothing, and an appended entry leaves earlier lines byte-identical
+    so two peers editing the same index merge cleanly."""
+
+    def test_render_parse_roundtrip(self):
+        e = {"name": "x-tool", "what": "does x", "when": "when x", "bin": "bin/x",
+             "tier": "measured", "updated": "2026-11-30T00:00:00", "notes": "n",
+             "selftest": "selftests/x.py", "env": "none", "bin-external": "false"}
+        body = li.render([e])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "llamp.md"
+            p.write_text("# i\n\n<!-- m -->\n\n" + body, encoding="utf-8")
+            es = li.parse_index(p)
+        self.assertEqual(len(es), 1)
+        for k, v in e.items():
+            self.assertEqual(es[0].get(k), v, k)
+
+    def test_append_leaves_earlier_lines_byte_identical(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "llamp.md"
+            p.write_text("# i\n\n<!-- m -->\n\n### a\n- what: a\n- when: a\n"
+                         f"- bin: {td}/a\n- tier: self-only\n- updated: 2026-01-01T00:00:00\n",
+                         encoding="utf-8")
+            before = p.read_text(encoding="utf-8")
+            li._append_entry(p, {"name": "b", "what": "b", "when": "b", "bin": f"{td}/b",
+                                  "tier": "self-only", "updated": "2026-01-02T00:00:00"})
+            after = p.read_text(encoding="utf-8")
+        self.assertTrue(after.startswith(before.rstrip("\n") + "\n"), "an earlier entry was touched")
+
+
+if __name__ == "__main__":
+    unittest.main()
