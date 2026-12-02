@@ -28,6 +28,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent          # .../.agents/llamp
+# INVOCATION is the UNRESOLVED directory the CLI was called from. When bin/llamp-index is a
+# symlink (the usual install), HERE follows the link into the repo but INVOCATION stays where
+# the user typed it. Two indexes can then sit at once, and only one is the default.
+INVOCATION = Path(__file__).parent.parent
 DEFAULT_INDEX = HERE / "llamp.md"
 VENV_DIR = HERE / "venvs"
 
@@ -154,6 +158,7 @@ def cmd_check(a) -> int:
         print(json.dumps([{"name": e["name"], "score": round(s, 2), "bin": e.get("bin", ""),
                           "when": e.get("when", "")} for s, e in hits], indent=1))
         return 0 if hits else 2
+    _index_note(a.index)
     if not hits:
         d = coding_density(a.text)
         print("NO LLAMP APPLICABLE"
@@ -208,6 +213,22 @@ def abs_path(value: str, index_file: str = "") -> Path:
         return p
     base = Path(index_file).resolve().parent if index_file else HERE.parent
     return base / p
+
+
+def _index_note(index_file: str) -> None:
+    """Name the index a command actually read, out loud. With the two-index split (a public
+    skeleton beside a private full lane), the default is ambiguous: run the CLI with no --index
+    and it reads HERE/llamp.md, which through the install symlink is the SKELETON, even though the
+    invocation directory beside it holds a different llamp.md. Say which one was read and flag the
+    neighbour, rather than silently routing a real task against the wrong list. Human output only:
+    --json stays pure data.
+    """
+    read = Path(index_file).resolve()
+    print(f"index: {read}")
+    neighbour = INVOCATION / "llamp.md"
+    if neighbour.exists() and neighbour.resolve() != read:
+        print(f"note: a different llamp.md sits beside the CLI ({neighbour.resolve()}); "
+              f"this command read {read}. Pass --index {neighbour} to work on that one.")
 
 
 def _probe(path: str, index_file: str = "") -> tuple:
@@ -490,6 +511,7 @@ def cmd_selftest(a) -> int:
     if getattr(a, "json", False):
         print(json.dumps(rows, indent=1))
         return 1 if bad else 0
+    _index_note(a.index)
     for r_ in rows:
         head = f"{r_['state']:9s}{r_['name']}"
         print(f"{head}  tier {r_['tier']}  {r_['detail']}" if r_["state"] == "OK"

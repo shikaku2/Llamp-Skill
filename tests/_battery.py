@@ -309,9 +309,10 @@ def verdict_probe(fails: list, CLI_src: str) -> None:
                            encoding="utf-8")
             r = subprocess.run([sys.executable, CLI_src, "--index", str(idx), "selftest"],
                                capture_output=True, text=True, timeout=60)
-            head = (r.stdout.splitlines() or [""])[0]
-            if not head.startswith(state):
-                fails.append(f"probe rc={code}: expected state {state}, got: {head[:120]!r}")
+            # the state row is `{STATE:9s}{name}`; the human view also opens with an `index:` line
+            # naming the file read, so locate the verdict row rather than assuming it is line 0.
+            if not any(ln.startswith(state) for ln in r.stdout.splitlines()):
+                fails.append(f"probe rc={code}: expected state {state}, got: {r.stdout[:120]!r}")
             if r.returncode != 1:
                 fails.append(f"probe rc={code}: selftest exit {r.returncode}, expected 1 (needs attention)")
         # and the two verdicts must be DIFFERENT words, or "no sample" reads as drift

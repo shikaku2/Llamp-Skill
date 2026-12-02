@@ -7,6 +7,8 @@ so it goes before the subcommand.
 """
 import importlib.util
 from importlib.machinery import SourceFileLoader
+import contextlib
+import io
 import json
 import os
 import re
@@ -30,6 +32,66 @@ SPEC.loader.exec_module(li)
 def run_cli(*args, cwd=None):
     return subprocess.run([sys.executable, DEFAULT_CLI, *args], capture_output=True, text=True,
                           timeout=60, cwd=str(cwd) if cwd else None)
+
+
+class TestIndexNote(unittest.TestCase):
+    """The two-index split (a public skeleton beside a private full lane) makes the DEFAULT
+    index ambiguous: with the CLI installed as a symlink, HERE follows the link into the repo, so
+    `check`/`selftest` with no --index read the SKELETON even though the private lane sits right
+    beside the CLI. The helper names which index it read and flags the neighbour - in human output
+    only, never in --json."""
+
+    def setUp(self):
+        self._saved = li.INVOCATION
+
+    def tearDown(self):
+        li.INVOCATION = self._saved
+
+    def _note(self, index_file):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            li._index_note(index_file)
+        return buf.getvalue()
+
+    def test_it_names_the_read_index(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            idx = td / "llamp.md"
+            idx.write_text("### one\n- bin: bin/one.py\n", encoding="utf-8")
+            li.INVOCATION = td  # the index beside the CLI IS the one read
+            out = self._note(str(idx))
+        self.assertIn("index:", out)
+        self.assertIn(str(idx.resolve()), out)
+        self.assertNotIn("different llamp.md", out)  # no false alarm when they match
+
+    def test_a_different_neighbour_index_is_flagged(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            private = td / "llamp.md"          # beside the CLI
+            read = td / "sub" / "llamp.md"     # the one actually read
+            (td / "sub").mkdir()
+            private.write_text("### private\n- bin: bin/p.py\n", encoding="utf-8")
+            read.write_text("### public\n- bin: bin/q.py\n", encoding="utf-8")
+            li.INVOCATION = td
+            out = self._note(str(read))
+        self.assertIn("index:", out)
+        self.assertIn(str(read.resolve()), out)
+        self.assertIn("different llamp.md", out)
+        self.assertIn("--index", out)  # tells you how to work on the other list
+
+    def test_json_output_stays_pure_data(self):
+        # a leading "index:" line would corrupt `llamp-index check … --json | json.load(stdin)`
+        c = run_cli("check", "count divisors of a number", "--json")
+        json.loads(c.stdout)  # must parse, i.e. no banner prepended
+        s = run_cli("selftest", "--json")
+        json.loads(s.stdout)
+        for r in (c, s):
+            self.assertFalse(r.stdout.lstrip().startswith("index:"), r.stdout[:80])
+
+    def test_human_check_names_the_index(self):
+        r = run_cli("check", "count divisors of a number")
+        first = r.stdout.splitlines()[0] if r.stdout else ""
+        self.assertTrue(first.startswith("index:"), r.stdout[:200])
 
 
 class TestPaths(unittest.TestCase):

@@ -31,7 +31,9 @@ never duplicates), symlinks the skill into `~/.agents/skills/llamp/SKILL.md` and
 `~/.agents/llamp/`. **They are symlinks: one copy of every file, so index edits are commits in the
 checkout and a peer's pull is your update.** `venvs/` is created as a *real* directory, because
 environments never travel. A target that exists and is not that link prints `CONFLICT` and is left
-alone until `--force`.
+alone until `--force`. On a box that keeps its own fuller `llamp.md` as a real file beside the repo's
+public skeleton, that is the CONFLICT it is protecting: never run `--force` there, or the private list
+is replaced by the skeleton link it was guarding.
 
 `--link-bins` additionally puts a PATH symlink (in `--path-dir`, default `~/.local/bin`) behind every
 IN-LANE bin, named after the file — `gguf-sections`, `ksmprofit.py` — so the commands are invocable

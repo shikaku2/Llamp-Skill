@@ -9,7 +9,12 @@ An **llamp** is one entry in `llamp.md`: a `what` line, a `when` line, and the p
 that already exists and works. The index is plain markdown — that file *is* the lane. Programs
 live in `bin/`, environments in `venvs/`.
 
-On this machine the live index is `~/.agents/llamp/llamp.md` (a symlink into the repo checkout).
+On this machine the live index is `~/.agents/llamp/llamp.md`. It can be a symlink into the repo
+checkout (one index, a plain clone) OR a real file the owner keeps outside git as a fuller private
+lane, with the repo holding a smaller public skeleton. In the private-lane layout the CLI is a
+symlink into the repo, so its default index follows that link to the SKELETON — `check`/`selftest`
+now print `index: <file>` and warn if a different `llamp.md` sits beside them. Edit a real file in
+whichever lane you mean; pass `--index` before the subcommand to name it.
 Read it before writing a script that might do the same job.
 
 ## The two hooks, as habits
@@ -68,6 +73,15 @@ One `### name` section, one field per line. Keep the field names exactly:
 5. **Portability first: stdlib-only, no runtime.** An llamp is markdown plus an existing program. If
    a program needs an environment, its launcher names the interpreter by absolute path
    (`venvs/<name>/bin/python`), the **lock** travels and the venv never does — see `venvs/README.md`.
+ 5b. **A symlink is a convenience wrapper, never the portable artifact.** What git backs up and a clone
+    resolves is a real file inside the lane (`bin/<name>`) or a lock (`venvs/<name>.lock`); the on-box
+    command (`~/.local/bin/<name>`) is a symlink INTO that committed file, so there is one copy yet it
+    is versioned. So "just symlink the script" is the wrong instinct for a tool the lane *owns*: put the
+    source in `bin/` so it is backed up and clone-portable, symlink only the launcher, and record its
+    environment as a `venvs/<name>.lock` (or pipx) rather than pointing at a foreign copy. Rule 2 is the
+    exception: a program whose canonical home is another repo is *pointed at in place* (`bin-external:
+    true`) and never copied, because a copy forks the upstream's fixes. Same for the index — edit a real
+    file per lane, so a private full list is never silently the skeleton a symlink happens to name.
 6. **Tiers:** `unreviewed` (swept out of scratch, a machine registered it at your click) →
    `attested` (used once, by me) → `measured` (its selftest passes today) →
    `closed-form` (the rule is stated, inputs and units pinned). Widening a bin's parameters is a
