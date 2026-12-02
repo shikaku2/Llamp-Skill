@@ -37,14 +37,14 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 ---
 
 ### gguf-sections
-- what: GGUF byte accountant — section account (header/KV/tensor-info/padding/payload), KV metadata keys, tensor dims+dtype+offsets, payload sha256, two-file comparison
-- when: any GGUF correctness or size question; before hand-writing ANY GGUF byte scanner (four throwaway scanners preceded it)
+- what: byte accountant + metadata reader for weight files — GGUF **and** safetensors (one file, or a sharded checkpoint dir read through its index): section account where every byte is attributed, KV/config metadata keys, tensor dims+dtype+offsets, per-part rollup (`--groups`, plus which layers differ in shape from their neighbours), payload sha256, two-file comparison; format detected from the magic, never the extension
+- when: any GGUF **or safetensors/HF checkpoint** size, completeness, or "is this download whole" question; the anatomy of a checkpoint before deciding whether a model fits a card; before hand-writing ANY weight-file header parser (four throwaway scanners preceded it)
 - bin: bin/gguf-sections
 - env: none (stdlib only; it reads the live ggml enum header at `GGUF_SECTIONS_GGML_H` if present)
 - selftest: selftests/gguf-sections.py
 - tier: measured
-- notes: total file size is NOT a correctness signal (it moves with model-card strings); the anchor is the pair (n_tensors, payload region). Bug fixes are edited in place in that file, not copied.
-- updated: 2026-11-30T18:11:40
+- notes: total file size is NOT a correctness signal (it moves with model-card strings); the anchor is the pair (n_tensors, payload region). For safetensors the informative numbers are trailing (the header's declared end vs the file), gaps between tensors, and dtype x shape vs the room the header reserves — `header + data == size` is trivially true and proves nothing. A config JSON dict or list over FLAT_TABLE (256) entries is answered by its COUNT instead of its contents, so a checkpoint's 151k-token vocab stays readable and `--json` stays small; the count is what a reader or a script wants, the tokens are not. `--json` inlines the per-tensor table up to 1000 tensors and says so above that; a script that needs the table passes `--with-tensors`. Quantized GGUF block sizes are deliberately not hardcoded. Bug fixes are edited in place in that file, not copied.
+- updated: 2026-12-02T15:33:57
 - bin-external: false
 
 

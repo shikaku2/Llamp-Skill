@@ -33,14 +33,14 @@ One `### name` section, one field per line. Keep the field names exactly:
 
 ```markdown
 ### gguf-sections
-- what: GGUF byte accountant — section account, KV metadata, tensor dims+dtype+offsets, payload sha256
-- when: any GGUF correctness or size question; before hand-writing ANY GGUF byte scanner
+- what: byte accountant for weight files, GGUF and safetensors — section account, KV/config metadata, tensor dims+dtype+offsets, payload sha256
+- when: any GGUF or safetensors/HF checkpoint size or completeness question; before hand-writing ANY weight-file header parser
 - bin: bin/gguf-sections
 - env: none (stdlib only)
 - selftest: selftests/gguf-sections.py
 - tier: measured
 - notes: total file size is NOT a correctness signal; the anchor is (n_tensors, payload region)
-- updated: 2026-11-30T00:00:00
+- updated: 2026-12-02T00:00:00
 ```
 
 ## Rules that keep it honest

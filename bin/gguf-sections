@@ -1,19 +1,36 @@
 #!/usr/bin/env python3
 """
-gguf-sections — GGUF byte accountant and metadata reader. Canonical copy lives in the llamp
-lane: apps/llamp/bin/gguf-sections, versioned in the public repo (github.com/shikaku2/Llamp-Skill),
-so its bug fixes have history. ~/.local/bin/gguf-sections is a symlink into it, which is why
-the command is still on PATH; one copy of the file, edited in the lane.
+gguf-sections — byte accountant and metadata reader for weight files: GGUF **and**
+HuggingFace safetensors (a file or a checkpoint directory, sharded ones included).
+Canonical copy lives in the llamp lane: apps/llamp/bin/gguf-sections, versioned in the
+public repo (github.com/shikaku2/Llamp-Skill), so its bug fixes have history.
+~/.local/bin/gguf-sections is a symlink into it, which is why the command is still on
+PATH; one copy of the file, edited in the lane.
 
-  gguf-sections FILE [FILE …]              per-file section account, every byte accounted
+  gguf-sections FILE|DIR [FILE|DIR …]      per-file section account, every byte accounted
   gguf-sections --compare A B              same weights? same metadata? where the byte
                                            difference actually is
-  gguf-sections --keys FILE [SUBSTR …]     KV metadata values, filtered by substring
-  gguf-sections --tensors FILE [SUBSTR …]  per-tensor table: dims, dtype, offset, size
-  gguf-sections --sha FILE [FILE …]        sha256 over exactly the tensor payload region
-  gguf-sections --json FILE                machine-readable dump (for scripts)
+  gguf-sections --keys FILE|DIR [SUBSTR …] metadata values: GGUF KV keys; for a checkpoint
+                                           dir every JSON file's dims and the header's
+                                           __metadata__, no weights loaded. A dict or list past
+                                           FLAT_TABLE (256) entries is answered by its COUNT
+                                           instead of its contents, and the walk descends
+                                           through a small dict to name the table where it
+                                           lives: "tokenizer.model.vocab = 151643 entries" is
+                                           the fact a reader or a script wants, the 151,643
+                                           tokens themselves would bury hidden_size in --keys
+                                           and turn --json into 15 MB of them
+  gguf-sections --tensors FILE|DIR [SUBSTR …]  per-tensor table: dims, dtype, offset, size
+  gguf-sections --groups FILE|DIR [SUBSTR …]  tensors rolled up by tower/component: which
+                                           part of a checkpoint costs how many bytes, and
+                                           which layers differ in shape from their neighbours
+  gguf-sections --sha FILE|DIR [FILE|DIR …] sha256 over exactly the tensor payload region
+  gguf-sections --json FILE|DIR [--with-tensors]   machine-readable dump (for scripts);
+                                           --with-tensors forces the per-tensor table even
+                                           past the 1000-tensor default cut-off
 
-No dependencies: GGUF v2/v3 is a flat binary format and hand-parsing it is ~150 lines.
+No dependencies: GGUF v2/v3 and safetensors are both flat formats and hand-parsing either
+one is ~150 lines. Format is detected from the file, not the extension.
 
 Why this exists
 ---------------
@@ -63,6 +80,25 @@ reports the payload region and each tensor's aligned span, labels the quantized 
 `unknown`, and closes the account at region level instead. A warning fires when a flat
 tensor's implied size is *bigger* than the room the file gives it — that is a real layout
 breakage, not padding.
+
+The safetensors layout, as read here
+------------------------------------
+  u64 header_len | header_len bytes of JSON | tensor data
+  header: {name: {dtype, shape, data_offsets: [from, to]}}  + optional "__metadata__"
+  data_offsets are relative to the start of the data region (8 + header_len), and the
+  format's own rule is that they are contiguous and non-overlapping in the order the
+  sorted offsets give. That rule is what the account checks, because it is the rule a
+  half-finished download breaks: a truncated file has a perfectly readable header whose
+  last tensors point past the end of the file. So this tool reports
+  `header + data region == size` (trivially true), and then the informative parts —
+  declared end vs file size (`trailing`), gaps between tensors (`unused`), per-tensor
+  `dtype x shape` vs the bytes the header actually reserves, and index cross-checks for a
+  sharded checkpoint (`model.safetensors.index.json`: does every mapped tensor exist in
+  exactly one shard, does `metadata.total_size` match the sum). Nothing loads the weights:
+  a 51.6 GB shard costs its ~2 KB header.
+  safetensors dtype names are strings in the header (F32/BF16/F16/F64/I64/I32/I16/I8/
+  U64/U32/U16/U8/BOOL/F8_E4M3/F8_E5M2), so no enum lookup is involved; an unrecognised
+  name is reported as unknown rather than counted as 0 bytes.
 """
 
 import glob
@@ -203,7 +239,301 @@ def prod(xs):
     return r
 
 
+def human(n):
+    """1024-based, for a line a person reads."""
+    for unit, div in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if abs(n) >= div:
+            return f"{n / div:.2f} {unit}"
+    return f"{n} B"
+
+
+# safetensors dtype name -> exact per-element bytes. The names are strings in the header,
+# so there is no enum to keep current; an unlisted name is reported unknown, never 0 bytes.
+ST_DTYPES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2,
+             "I64": 8, "I32": 4, "I16": 2, "I8": 1,
+             "U64": 8, "U32": 4, "U16": 2, "U8": 1, "BOOL": 1,
+             "F8_E4M3": 1, "F8_E5M2": 1}
+
+# A JSON dict bigger than this is a lookup table, not a group of config dims: a real
+# config.json runs to tens of keys, a checkpoint's vocab.json / tokenizer.json to tens of
+# thousands. The big ones are reported by COUNT and not flattened — the count is the fact a
+# reader or a script wants, the 151,643 individual tokens are not, and flattening them buries
+# hidden_size in --keys and turns --json into 15 MB of tokens.
+FLAT_TABLE = 256
+
+
+def table_note(n):
+    """What a too-big-to-flatten dict or list is reported as: its size survives, its items do not."""
+    return f"{n} entries, a table rather than config dims: not flattened"
+
+
+def deep_len(v, limit=FLAT_TABLE):
+    """Items anywhere inside a nested dict/list, counted only up to `limit`: enough to tell a
+    table from a config value, and cheap on a 150k-entry one because it stops at the pass."""
+    if not isinstance(v, (dict, list)):
+        return 0
+    n = len(v)
+    if n > limit:
+        return n
+    for x in (v.values() if isinstance(v, dict) else v):
+        n += deep_len(x, limit)
+        if n > limit:
+            return n
+    return n
+
+
+def read_st_header(path):
+    """(header_len, header) from a safetensors file — reads 8 + header_len bytes, nothing else.
+
+    A 51.6 GB shard costs its ~2 KB header, which is what makes a checkpoint anatomy read
+    cheap enough to run before deciding whether a model fits anywhere.
+    """
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if len(head) != 8:
+            raise SystemExit(f"{path}: too small to be a weight file ({len(head)} bytes)")
+        n = struct.unpack("<Q", head)[0]
+        if n < 2 or n > 1 << 24:      # a tensor table is tens of KB, not megabytes
+            raise SystemExit(f"{path}: not a GGUF (no magic) and not a safetensors "
+                             f"(header length {n} is not plausible)")
+        blob = f.read(n)
+        if len(blob) != n:
+            raise SystemExit(f"{path}: truncated safetensors header "
+                             f"(wanted {n} bytes, the file has {len(blob)})")
+    try:
+        hdr = json.loads(blob)
+    except json.JSONDecodeError:
+        raise SystemExit(f"{path}: not a GGUF (no magic) and not a safetensors "
+                         f"(the header is not JSON)")
+    if not isinstance(hdr, dict):
+        raise SystemExit(f"{path}: not a safetensors file (the header is not an object)")
+    return n, hdr
+
+
+def parse_safetensors(path):
+    """One safetensors shard, accounted: header + data region, with the format's contiguity
+    rule checked instead of assumed (that rule is exactly what a half-finished download breaks)."""
+    header_len, hdr = read_st_header(path)
+    size = os.path.getsize(path)
+    data_start = 8 + header_len
+    data_region = size - data_start
+
+    tensors, order, warns = {}, [], []
+    for name, meta in hdr.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(meta, dict) or "data_offsets" not in meta:
+            warns.append(f"{name}: header entry has no data_offsets")
+            continue
+        shape = tuple(meta.get("shape") or [])
+        dtype = meta.get("dtype") or "?"
+        offs = list(meta["data_offsets"]) + [0, 0]
+        frm, to = int(offs[0]), int(offs[1])
+        tensors[name] = (dtype, shape, frm, to)
+        order.append((frm, to, name))
+    order.sort()
+
+    gaps, prev, declared_end = 0, 0, 0
+    for frm, to, _ in order:
+        if frm > prev:
+            gaps += frm - prev
+        prev = max(prev, to)
+        declared_end = max(declared_end, to)
+    over = [(name, to) for frm, to, name in order if to > data_region]
+    for name, to in sorted(over, key=lambda x: -x[1])[:6]:
+        warns.append(f"{name}: the header ends it at +{to} B but the file gives only "
+                     f"{data_region} B of data after its header — truncated download")
+    if len(over) > 6:
+        warns.append(f"… and {len(over) - 6} more tensors pointing past the end")
+
+    info, flat_sum, n_unknown, n_bad, dtypes = {}, 0, 0, 0, set()
+    for frm, to, name in order:
+        dtype, shape, _, _ = tensors[name]
+        ne, room = prod(shape), to - frm
+        dbytes = ST_DTYPES.get(dtype)
+        dtypes.add(dtype)
+        if dbytes is None:
+            n_unknown += 1
+            implied = None
+        else:
+            implied = ne * dbytes
+            flat_sum += implied
+            if implied != room:
+                n_bad += 1
+                warns.append(f"{name}: {dtype} x {'x'.join(str(s) for s in shape)} = "
+                             f"{implied} B but the header reserves {room} B")
+        info[name] = dict(dims=shape, dtype=dtype, dtype_name=dtype, n_elems=ne,
+                          offset=frm, end=to, size=implied, span=room)
+
+    meta = hdr.get("__metadata__") or {}
+    return dict(path=path, size=size, format="safetensors", n_tensors=len(tensors),
+                params=sum(i["n_elems"] for i in info.values()),
+                header_len=header_len, kv_cost=header_len, ti_bytes=0,
+                data_start=data_start, data_region=data_region,
+                declared_end=declared_end, trailing=data_region - declared_end, gaps=gaps,
+                align=1, align_declared=True, pad_before=0,
+                tensors=tensors, tensor_info=info, tensor_order=[n for _, _, n in order],
+                n_quantized=n_unknown, known_sizes=n_unknown == 0, flat_sum=flat_sum,
+                n_bad_size=n_bad, warnings=warns,
+                n_lora=sum(1 for n in tensors if ".lora_" in n),
+                dtypes=sorted(dtypes),
+                kv_values={f"__metadata__.{k}": v for k, v in meta.items()},
+                index=None, dir=None,
+                shards=[dict(name=os.path.basename(path), path=path, size=size,
+                             header_len=header_len, data_start=data_start,
+                             data_region=data_region, n_tensors=len(tensors),
+                             flat_sum=flat_sum)])
+
+
+def parse_dir(path):
+    """A checkpoint directory: every shard accounted, plus the index cross-checks a sharded
+    download needs (is every mapped tensor really in exactly one shard, and does
+    metadata.total_size match the bytes the headers claim)."""
+    files = sorted(glob.glob(os.path.join(path, "*.safetensors")))
+    if not files:
+        raise SystemExit(f"{path}: no .safetensors files in this directory")
+    idx_files = sorted(glob.glob(os.path.join(path, "*.safetensors.index.json")))
+    parts = [parse_safetensors(f) for f in files]
+
+    d = dict(parts[0])
+    d["path"], d["dir"] = path, path
+    d["format"] = "safetensors (checkpoint dir)"
+    d["size"] = sum(p["size"] for p in parts)
+    d["n_tensors"] = sum(p["n_tensors"] for p in parts)
+    d["params"] = sum(p["params"] for p in parts)
+    d["header_len"] = sum(p["header_len"] for p in parts)
+    d["kv_cost"], d["ti_bytes"] = d["header_len"], 0
+    d["data_start"] = sum(p["data_start"] for p in parts)
+    d["data_region"] = sum(p["data_region"] for p in parts)
+    d["declared_end"] = sum(p["declared_end"] for p in parts)
+    d["trailing"] = sum(p["trailing"] for p in parts)
+    d["gaps"] = sum(p["gaps"] for p in parts)
+    d["flat_sum"] = sum(p["flat_sum"] for p in parts)
+    d["n_quantized"] = sum(p["n_quantized"] for p in parts)
+    d["known_sizes"] = all(p["known_sizes"] for p in parts)
+    d["n_bad_size"] = sum(p["n_bad_size"] for p in parts)
+    d["n_lora"] = sum(p["n_lora"] for p in parts)
+    d["dtypes"] = sorted({t for p in parts for t in p["dtypes"]})
+    d["warnings"] = [f"{os.path.basename(p['path'])}: {w}" for p in parts for w in p["warnings"]]
+    d["tensors"], d["tensor_info"], d["tensor_order"] = {}, {}, []
+    d["kv_values"] = {}
+    for p in parts:
+        for name, t in p["tensors"].items():
+            d["tensors"][name] = t
+            d["tensor_info"][name] = dict(p["tensor_info"][name],
+                                          shard=os.path.basename(p["path"]))
+            d["tensor_order"].append(name)
+        d["kv_values"].update(p["kv_values"])
+
+    # every JSON in the dir, without loading a single weight: config.json's dims, and a shipped
+    # tokenizer file answered by its entry count when it is a table instead of a set of dims.
+    for jf in sorted(glob.glob(os.path.join(path, "*.json"))):
+        if jf.endswith(".index.json"):
+            continue
+        try:
+            cfg = json.load(open(jf))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        stem = os.path.basename(jf)[:-5]
+        prefix = "" if stem == "config" else stem + "."
+        if len(cfg) > FLAT_TABLE:
+            d["kv_values"][stem] = table_note(len(cfg))
+            continue
+        d["kv_values"].update({prefix + k: v for k, v in flatten_json(cfg)})
+
+    index = None
+    if idx_files:
+        try:
+            index = json.load(open(idx_files[0]))
+        except (json.JSONDecodeError, OSError) as exc:
+            d["warnings"].append(f"{os.path.basename(idx_files[0])}: unreadable ({exc})")
+    if index:
+        wmap = index.get("weight_map") or {}
+        where = {}
+        for p in parts:
+            for name in p["tensors"]:
+                where.setdefault(name, []).append(os.path.basename(p["path"]))
+        missing = sorted(set(wmap) - set(where))
+        extra = sorted(set(where) - set(wmap))
+        dupes = sorted(n for n, s in where.items() if len(s) > 1)
+        misplaced = [f"{n}: index says {wmap[n]}, the headers put it in {', '.join(where[n])}"
+                     for n in sorted(set(wmap) & set(where)) if wmap[n] not in where[n]]
+        total = (index.get("metadata") or {}).get("total_size")
+        claim = d["flat_sum"] if d["known_sizes"] else sum(i["room"] for i in d["tensor_info"].values())
+        for msg in ([f"{len(missing)} tensor(s) the index maps are in no shard, e.g. {missing[:4]}"]
+                    if missing else []) + \
+                   ([f"{len(extra)} tensor(s) in a shard that the index does not map, e.g. {extra[:4]}"]
+                    if extra else []) + \
+                   ([f"{len(dupes)} tensor(s) present in more than one shard, e.g. {dupes[:4]}"]
+                    if dupes else []) + \
+                   [f"index misplaces a tensor: {m}" for m in misplaced[:4]] + \
+                   ([f"index metadata.total_size {total:,} != the headers' {claim:,} B"
+                     f" ({total - claim:+,} B)"] if isinstance(total, int) and total != claim else []):
+            d["warnings"].append(msg)
+        for k, v in (index.get("metadata") or {}).items():
+            d["kv_values"].setdefault(f"index.metadata.{k}", v)
+    d["index"] = dict(file=os.path.basename(idx_files[0]) if idx_files else None,
+                      n_mapped=len((index or {}).get("weight_map") or {})) if idx_files else None
+    d["shards"] = [dict(name=os.path.basename(p["path"]), path=p["path"], size=p["size"],
+                        header_len=p["header_len"], data_start=p["data_start"],
+                        data_region=p["data_region"], n_tensors=p["n_tensors"],
+                        flat_sum=p["flat_sum"]) for p in parts]
+    d["n_json"] = sum(1 for _ in glob.glob(os.path.join(path, "*.json")))
+    return d
+
+
+def flatten_json(obj, prefix=""):
+    """config.json -> flat dotted keys, stopping at short lists and at tables.
+
+    A dict or list with more than FLAT_TABLE items in it is answered by its COUNT (table_note);
+    when the table sits *inside* a small dict the walk goes down to name it, so a BPE
+    checkpoint reports `tokenizer.model.vocab = 151643 entries …` rather than embedding 11 MB of
+    tokens and merge pairs in the middle of --json or printing 151,643 lines under --keys.
+    """
+    out = []
+    for k, v in obj.items():
+        key = f"{prefix}{k}"
+        if isinstance(v, dict) and len(v) > FLAT_TABLE:
+            out.append((key, table_note(len(v))))            # this value IS the table
+        elif isinstance(v, list) and deep_len(v) > FLAT_TABLE:
+            out.append((key, table_note(len(v))))            # a list of 151k merge pairs
+        elif isinstance(v, dict) and deep_len(v) > FLAT_TABLE:
+            out += flatten_json(v, key + ".")                # the table is in there: go name it
+        elif isinstance(v, dict) and all(isinstance(x, (int, float, str, bool)) for x in v.values()):
+            out += flatten_json(v, key + ".")
+        else:
+            out.append((key, v))
+    return out
+
+
 def parse(path):
+    """Dispatch on the bytes, not the extension: GGUF, one safetensors, or a checkpoint dir."""
+    if os.path.isdir(path):
+        return parse_dir(path)
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+    except OSError as exc:
+        raise SystemExit(f"{path}: cannot read: {exc}")
+    if magic == b"GGUF":
+        d = parse_gguf(path)
+        d["format"] = "gguf"
+        # The safetensors-side keys, filled with what a GGUF has instead: a GGUF declares no
+        # end for its data (the region IS the tensors' room) and has no index file.
+        for k, v in (("params", None), ("header_len", None), ("declared_end", None),
+                     ("trailing", None), ("gaps", None), ("index", None), ("dir", None)):
+            d.setdefault(k, v)
+        d.setdefault("shards", [dict(name=os.path.basename(path), path=path, size=d["size"],
+                                     header_len=None, data_start=d["data_start"],
+                                     data_region=d["data_region"], n_tensors=d["n_tensors"],
+                                     flat_sum=d["flat_sum"])])
+        return d
+    return parse_safetensors(path)
+
+
+def parse_gguf(path):
     with open(path, "rb") as f:
         if f.read(4) != b"GGUF":
             raise SystemExit(f"{path}: not a GGUF (no magic)")
@@ -289,16 +619,16 @@ def parse(path):
 
 
 def accounted(d):
-    """Everything before the tensor region + padding + the region itself."""
-    return d["ti_end"] + d["pad_before"] + d["data_region"]
+    """Everything before the tensor region + the region itself. True for both formats:
+    `size - accounted = 0` is the tool's own rule."""
+    return d["data_start"] + d["data_region"]
 
 
-def payload_sha(path, d):
-    """sha256 over exactly the tensor-data region."""
+def _region_sha(fpath, start, length):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        f.seek(d["data_start"])
-        left = d["data_region"]
+    with open(fpath, "rb") as f:
+        f.seek(start)
+        left = length
         while left > 0:
             b = f.read(min(1 << 20, left))
             if not b:
@@ -308,78 +638,146 @@ def payload_sha(path, d):
     return h.hexdigest()
 
 
+def payload_sha(path, d):
+    """sha256 over exactly the tensor-data region(s). A checkpoint dir answers one digest
+    per shard — hashing across a shard boundary would be a hash of nothing in particular."""
+    if d.get("dir"):
+        return [_region_sha(s["path"], s["data_start"], s["data_region"]) for s in d["shards"]]
+    return _region_sha(path, d["data_start"], d["data_region"])
+
+
+def digest(x):
+    """One hex string for the answer of payload_sha, dir or not: a dir's combined digest is
+    the sha256 of its per-shard digests joined in shard order."""
+    if isinstance(x, str):
+        return x
+    return hashlib.sha256("".join(x).encode()).hexdigest() + " (combined " + str(len(x)) + " shards)"
+
+
 def report(d):
+    def line(k, v):
+        print(f"   {k:13} {v}")
+
     print(d["path"])
-    for k in ("size", "version", "n_tensors", "n_kv", "kv_cost", "ti_start", "ti_end",
-              "ti_bytes", "align", "pad_before", "data_start", "data_region", "n_lora"):
-        print(f"   {k:13} {d[k]}")
+    line("size", d["size"])
+    line("format", d["format"])
+    line("n_tensors", d["n_tensors"])
     acct = accounted(d)
-    print(f"   {'accounted':13} {acct}  (size - accounted = {d['size'] - acct})")
-    if d["known_sizes"]:
-        padding = d["data_region"] - d["flat_sum"]
-        print(f"   {'tensor bytes':13} {d['flat_sum']}  (every dtype flat, "
-              f"alignment padding inside the region = {padding})")
+    st = str(d["format"]).startswith("safetensors")
+    if st:
+        line("params", f"{d['params']:,} elements")
+        line("header_len", d["header_len"])
+        line("data_start", d["data_start"])
+        line("data_region", d["data_region"])
+        line("accounted", f"{acct}  (size - accounted = {d['size'] - acct})")
+        line("declared_end", d["declared_end"])
+        line("trailing", f"{d['trailing']} B the header does not claim")
+        line("gaps", f"{d['gaps']} B unused between tensors")
+        if d["known_sizes"]:
+            line("tensor bytes", f"{d['flat_sum']}  (dtype x shape, for every tensor)")
+        else:
+            line("tensor bytes", f"{d['flat_sum']} known + {d['n_quantized']} tensor(s) with a "
+                                 f"dtype name this reader does not size")
+        line("payload", f"{d['data_region']} B  ({human(d['data_region'])}, "
+                        f"gguf-sections --sha {d['path']} to hash)")
+        line("dtypes", ", ".join(d["dtypes"]))
+        line("shards", len(d["shards"]) if d["dir"] else 1)
+        if d["dir"]:
+            for s in d["shards"]:
+                print(f"   {'shard':13} {s['n_tensors']:>6} tensors  {s['data_region']:>14,} B "
+                      f"payload  {s['name']}")
+            if d.get("index"):
+                line("index", f"{d['index']['file']} maps {d['index']['n_mapped']} tensors")
     else:
-        print(f"   {'tensor bytes':13} {d['flat_sum']} known + {d['n_quantized']} quantized "
-              f"tensor(s) whose block sizes this reader does not assume")
-    print(f"   {'payload':13} {d['data_region']} B  (gguf-sections --sha {d['path']} to hash)")
-    print(f"   {'dtypes':13} {', '.join(d['dtypes'])}")
-    if not d["align_declared"]:
-        print(f"   {'note':13} general.alignment absent, assumed 32")
-    if DTYPE_SOURCE is None:
-        print(f"   {'note':13} ggml.h not found, using the built-in ggml_type snapshot")
+        for k in ("version", "n_kv", "kv_cost", "ti_start", "ti_end", "ti_bytes", "align",
+                  "pad_before", "data_start", "data_region", "n_lora"):
+            line(k, d[k])
+        line("accounted", f"{acct}  (size - accounted = {d['size'] - acct})")
+        if d["known_sizes"]:
+            line("tensor bytes", f"{d['flat_sum']}  (every dtype flat, alignment padding inside "
+                                 f"the region = {d['data_region'] - d['flat_sum']})")
+        else:
+            line("tensor bytes", f"{d['flat_sum']} known + {d['n_quantized']} quantized "
+                                 f"tensor(s) whose block sizes this reader does not assume")
+        line("payload", f"{d['data_region']} B  (gguf-sections --sha {d['path']} to hash)")
+        line("dtypes", ", ".join(d["dtypes"]))
+        if not d["align_declared"]:
+            line("note", "general.alignment absent, assumed 32")
+        if DTYPE_SOURCE is None:
+            line("note", "ggml.h not found, using the built-in ggml_type snapshot")
     for w in d["warnings"][:8]:
-        print(f"   {'WARN':13} {w}")
+        line("WARN", w)
     if len(d["warnings"]) > 8:
-        print(f"   {'WARN':13} … and {len(d['warnings']) - 8} more")
+        line("WARN", f"… and {len(d['warnings']) - 8} more")
 
 
 def compare(pa, pb):
     a, b = parse(pa), parse(pb)
     print(f"comparing\n  A {pa}\n  B {pb}")
+    if a["format"] != b["format"]:
+        raise SystemExit(f"cannot compare a {a['format']} with a {b['format']}: different "
+                         "layouts. Account them separately, or compare two files of one format.")
     same_tensors = a["tensors"] == b["tensors"]
     print(f"  tensor-info identical (names+dims+dtype+offsets): {same_tensors}"
           f"   A {a['n_tensors']} / {a['ti_bytes']} B"
           f"   B {b['n_tensors']} / {b['ti_bytes']} B")
-    ha, hb = payload_sha(pa, a), payload_sha(pb, b)
+    ha, hb = digest(payload_sha(pa, a)), digest(payload_sha(pb, b))
     print(f"  tensor payload identical: {ha == hb}"
           f"   A {a['data_region']} B sha256 {ha[:16]}…"
           f"   B {b['data_region']} B sha256 {hb[:16]}…")
     print(f"  size difference: {b['size'] - a['size']:+d} B")
-    for label, key in (("KV metadata", "kv_cost"), ("tensor-info", "ti_bytes"),
-                       ("payload region", "data_region"), ("pad before data", "pad_before")):
-        print(f"    {label:14} {a[key]:>13} -> {b[key]:>13}   ({b[key] - a[key]:+d})")
-    print(f"    {'alignment':14} {a['align']:>13} -> {b['align']:>13}")
-    only_a = sorted(set(a["kv_keys"]) - set(b["kv_keys"]))
-    only_b = sorted(set(b["kv_keys"]) - set(a["kv_keys"]))
+    labels = [("KV metadata", "kv_cost"), ("tensor-info", "ti_bytes"),
+              ("payload region", "data_region"), ("pad before data", "pad_before")]
+    if str(a["format"]).startswith("safetensors"):
+        labels = [("header JSON", "header_len"), ("payload region", "data_region"),
+                  ("unused between tensors", "gaps"), ("unused after the last tensor", "trailing")]
+    for label, key in labels:
+        print(f"    {label:26} {a[key]:>13} -> {b[key]:>13}   ({b[key] - a[key]:+d})")
+    print(f"    {'tensor names':26} {len(a['tensors']):>13} -> {len(b['tensors']):>13}")
+    only_a = sorted(set(a["tensors"]) - set(b["tensors"]))
+    only_b = sorted(set(b["tensors"]) - set(a["tensors"]))
     if only_a:
-        print(f"  keys only in A: {', '.join(only_a)}")
+        print(f"  tensors only in A: {only_a[:8]}{' …' if len(only_a) > 8 else ''}")
     if only_b:
-        print(f"  keys only in B: {', '.join(only_b)}")
-    for k in sorted(set(a["kv_keys"]) & set(b["kv_keys"])):
-        if a["kv_keys"][k] != b["kv_keys"][k]:
-            print(f"  key grew/shrank: {k}  {a['kv_keys'][k]} -> {b['kv_keys'][k]}")
+        print(f"  tensors only in B: {only_b[:8]}{' …' if len(only_b) > 8 else ''}")
+    for k in sorted(set(a["tensor_info"]) & set(b["tensor_info"])):
+        ia, ib = a["tensor_info"][k], b["tensor_info"][k]
+        if (ia["dims"], ia["dtype_name"]) != (ib["dims"], ib["dtype_name"]):
+            print(f"  shape/dtype differs: {k}  {ia['dims']} {ia['dtype_name']} -> "
+                  f"{ib['dims']} {ib['dtype_name']}")
+    ka, kb = a["kv_keys"], b.get("kv_keys", {})
+    only_ka = sorted(set(ka) - set(kb))
+    only_kb = sorted(set(kb) - set(ka))
+    if only_ka:
+        print(f"  keys only in A: {', '.join(only_ka[:12])}{' …' if len(only_ka) > 12 else ''}")
+    if only_kb:
+        print(f"  keys only in B: {', '.join(only_kb[:12])}{' …' if len(only_kb) > 12 else ''}")
+    for k in sorted(set(ka) & set(kb)):
+        if ka[k] != kb[k]:
+            print(f"  key grew/shrank: {k}  {ka[k]} -> {kb[k]}")
     diff_vals = [k for k in sorted(set(a["kv_values"]) & set(b["kv_values"]))
                  if a["kv_values"][k] != b["kv_values"][k]]
     for k in diff_vals[:12]:
         print(f"  value differs: {k}\n      A {a['kv_values'][k]}\n      B {b['kv_values'][k]}")
     if len(diff_vals) > 12:
         print(f"  … and {len(diff_vals) - 12} more keys with different values")
-    if not same_tensors:
-        missing = sorted(set(a["tensors"]) - set(b["tensors"]))[:8]
-        extra = sorted(set(b["tensors"]) - set(a["tensors"]))[:8]
-        print(f"  tensor names only in A: {missing}")
-        print(f"  tensor names only in B: {extra}")
+
+
+def fmt_value(v):
+    if isinstance(v, list):
+        head = ", ".join(str(x) for x in v[:12])
+        return "[" + head + (f", … +{len(v) - 12} more" if len(v) > 12 else "") + "]"
+    if isinstance(v, dict):
+        head = ", ".join(f"{k}: {x}" for k, x in list(v.items())[:6])
+        return "{" + head + (f", … +{len(v) - 6} more" if len(v) > 6 else "") + "}"
+    return v
 
 
 def keys(d, subs):
     for k in sorted(d["kv_values"]):
         if subs and not any(s.lower() in k.lower() for s in subs):
             continue
-        v = d["kv_values"][k]
-        if isinstance(v, list):
-            v = "[" + ", ".join(str(x) for x in v) + "]"
-        print(f"  {k} = {v}")
+        print(f"  {k} = {fmt_value(d['kv_values'][k])}")
 
 
 def tensors(d, subs):
@@ -395,11 +793,104 @@ def tensors(d, subs):
               f"{i['offset']:>12} {size:>12} {i['span']:>12}")
 
 
+def group_key(name):
+    """Which part of a checkpoint a tensor belongs to, without one group per layer.
+
+      model.language_model.layers.15.mlp.down_proj.weight   -> language_model.layers
+      model.language_model.embed_tokens_per_layer.weight    -> language_model.embed_tokens_per_layer
+      model.audio_tower.subsample_conv_projection.layer0.conv.weight
+                                                            -> audio_tower.subsample_conv_projection
+      blk.0.ffn_up.weight                                   -> blk
+
+    A layer index ends the key (the group is whatever the index sits under); two components
+    is the depth cap, so a tower's internals roll up instead of each conv layer becoming a
+    group of its own.
+    """
+    base = re.sub(r"\.(weight|bias)$", "", name)
+    if base.startswith("model."):
+        base = base[len("model."):]
+    out = []
+    for p in base.split("."):
+        if p.isdigit():
+            break
+        out.append(p)
+        if len(out) == 2:
+            break
+    return ".".join(out) or base
+
+
+def layer_tail(name):
+    """(layer index or None, the component path under it) for a tensor name."""
+    base = re.sub(r"\.(weight|bias)$", "", name)
+    parts = base.split(".")
+    for i, p in enumerate(parts):
+        if p.isdigit():
+            return int(p), ".".join(parts[i + 1:]) or "?"
+    return None, ".".join(parts[1:] if parts[:1] == ["model"] else parts) or "?"
+
+
+def index_ranges(idxs):
+    """[0,1,2,3,19,34] -> '0-3,19,34' (capped, this is a hint, not a manifest)."""
+    xs = sorted(set(idxs))
+    out, s, prev = [], xs[0], xs[0]
+    for x in xs[1:]:
+        if x == prev + 1:
+            prev = x
+            continue
+        out.append(f"{s}-{prev}" if s != prev else str(s))
+        s = prev = x
+    out.append(f"{s}-{prev}" if s != prev else str(s))
+    shown = out[:6]
+    return ",".join(shown) + (f",…+{len(out) - 6}" if len(out) > 6 else "")
+
+
+def groups(d, subs):
+    agg = {}
+    for name in d["tensor_order"]:
+        i = d["tensor_info"][name]
+        g = group_key(name)
+        if subs and not any(s.lower() in g.lower() for s in subs):
+            continue
+        a = agg.setdefault(g, dict(n=0, elems=0, bytes=0, unknown=0, dtypes=set(),
+                                   variants={}, layers=set()))
+        a["n"] += 1
+        a["elems"] += i["n_elems"]
+        a["bytes"] += i["size"] if i["size"] is not None else i["span"]
+        if i["size"] is None:
+            a["unknown"] += 1
+        a["dtypes"].add(i["dtype_name"])
+        idx, tail = layer_tail(name)
+        if idx is not None:
+            a["layers"].add(idx)
+            a["variants"].setdefault(tail, {}).setdefault(
+                "x".join(str(x) for x in i["dims"]), []).append(idx)
+    total = sum(a["bytes"] for a in agg.values()) or 1
+    print(f"  {'group':44} {'tensors':>7} {'elements':>14} {'bytes':>15} {'share':>6}  dtypes")
+    for g, a in sorted(agg.items(), key=lambda kv: -kv[1]["bytes"]):
+        tag = f"  (+{a['unknown']} unsizeable)" if a["unknown"] else ""
+        print(f"  {g:44} {a['n']:>7} {a['elems']:>14,} {a['bytes']:>15,} "
+              f"{100 * a['bytes'] / total:5.1f}%  {','.join(sorted(a['dtypes']))}{tag}")
+    variants = [(g, tail, shapes) for g, a in sorted(agg.items())
+                for tail, shapes in sorted(a["variants"].items()) if len(shapes) > 1]
+    print("\n  tensors whose shape differs across layers of the same group "
+          "(a config.json reports one width; the checkpoint has several):")
+    if not variants:
+        print("    none — every group is uniform in shape")
+    for g, tail, shapes in variants:
+        parts = ", ".join(f"{dims} x{len(idxs)} [{index_ranges(idxs)}]"
+                          for dims, idxs in sorted(shapes.items(), key=lambda kv: min(kv[1])))
+        print(f"    {g}.{tail:26} {parts}")
+
+
+USAGE = ("usage: gguf-sections FILE|DIR… | --compare A B | --keys FILE|DIR [SUBSTR…] | "
+         "--tensors FILE|DIR [SUBSTR…] | --groups FILE|DIR [SUBSTR…] | --sha FILE|DIR… | "
+         "--json FILE|DIR")
+
+
 def main():
     args = sys.argv[1:]
     if not args:
-        raise SystemExit("usage: gguf-sections FILE… | --compare A B | --keys FILE [SUBSTR…] | "
-                         "--tensors FILE [SUBSTR…] | --sha FILE… | --json FILE")
+        raise SystemExit(USAGE)
     mode, args = args[0], args[1:]
     if mode in ("-h", "--help"):
         print(__doc__)
@@ -407,28 +898,49 @@ def main():
         if len(args) != 2:
             raise SystemExit("usage: gguf-sections --compare FILE_A FILE_B")
         compare(args[0], args[1])
-    elif mode in ("--keys", "--tensors"):
+    elif mode in ("--keys", "--tensors", "--groups"):
         if not args:
-            raise SystemExit(f"usage: gguf-sections {mode} FILE [SUBSTR …]")
+            raise SystemExit(f"usage: gguf-sections {mode} FILE|DIR [SUBSTR …]")
         d = parse(args[0])
         if mode == "--keys":
-            print(f"{d['path']}  ({d['n_kv']} KV entries)")
+            src = ", from this dir's JSON files + header __metadata__" if d.get("dir") else ""
+            print(f"{d['path']}  ({len(d['kv_values'])} metadata entries{src})")
             keys(d, args[1:])
-        else:
+        elif mode == "--tensors":
             print(f"{d['path']}  ({d['n_tensors']} tensors, payload region {d['data_region']} B)")
             tensors(d, args[1:])
+        else:
+            print(f"{d['path']}  ({d['n_tensors']} tensors rolled up by part)")
+            groups(d, args[1:])
     elif mode == "--json":
+        if not args:
+            raise SystemExit("usage: gguf-sections --json FILE|DIR [--with-tensors]")
+        with_tensors = "--with-tensors" in args[1:]
+        args = [a for a in args if a != "--with-tensors"]
         if len(args) != 1:
-            raise SystemExit("usage: gguf-sections --json FILE")
+            raise SystemExit("usage: gguf-sections --json FILE|DIR [--with-tensors]")
         d = parse(args[0])
-        out = {k: v for k, v in d.items() if k != "tensors"}
+        out = {k: v for k, v in d.items() if k not in ("tensors", "tensor_info")}
+        if d["n_tensors"] <= 1000 or with_tensors:
+            out["tensor_info"] = d["tensor_info"]
+        else:
+            out["tensor_info"] = f"omitted ({d['n_tensors']} tensors; use --tensors, " \
+                                 f"or pass --with-tensors)"
         out["accounted"] = accounted(d)
         out["dtype_source"] = DTYPE_SOURCE
         print(json.dumps(out, indent=2, default=str))
     elif mode == "--sha":
+        if not args:
+            raise SystemExit("usage: gguf-sections --sha FILE|DIR…")
         for p in args:
             d = parse(p)
-            print(f"{payload_sha(p, d)}  {d['data_region']} B payload  {p}")
+            hs = payload_sha(p, d)
+            if isinstance(hs, list):
+                for s, h in zip(d["shards"], hs):
+                    print(f"{h}  {s['data_region']} B payload  {s['path']}")
+                print(f"{digest(hs)}  combined over {len(hs)} shards  {p}")
+            else:
+                print(f"{hs}  {d['data_region']} B payload  {p}")
     else:
         for p in [mode] + args:
             report(parse(p))

@@ -111,17 +111,21 @@ and units pinned).
 
 ## The exemplar: `gguf-sections`
 
-A GGUF byte accountant that answers the questions that cost the most re-derivation: how many bytes
+A byte accountant for weight files — GGUF **and** HuggingFace safetensors, one file or a sharded
+checkpoint dir — that answers the questions that cost the most re-derivation: how many bytes
 are header vs KV metadata vs tensor-info vs padding vs payload; which section grew between two
-exports of "the same" weights; is the tensor payload actually identical. Its whole lesson is in one
-line of the index:
+exports of "the same" weights; is the tensor payload actually identical; is a big download whole
+(its header ends a tensor past the end of the file, or leaves bytes unused between tensors).
+Its whole lesson is in one line of the index:
 
 > total file size is **not** a correctness signal — it moves with model-card strings. The anchor is
 > the pair `(n_tensors, payload region)`.
 
 Four throwaway scanners were hand-written before it existed. Its `selftest` re-checks the accounting
 identities (`24 + kv + tensor-info + padding == data_start`, `data_start + payload == size`) and the
-dtype-enum lookup, so a drift in the tool shows up here instead of in someone's wrong conclusion.
+dtype-enum lookup on a real GGUF, and on synthesized safetensors fixtures re-checks the failure modes
+a half-finished download actually produces, so a drift in the tool shows up here instead of in
+someone's wrong conclusion.
 
 ### Two `bin:` forms, both live here
 
