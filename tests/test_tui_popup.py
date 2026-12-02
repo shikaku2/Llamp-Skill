@@ -45,8 +45,27 @@ class TestReviewPopup(unittest.TestCase):
                 (lamp / "bin" / name).symlink_to(src)
             # a real COPY, not a symlink: the right-click retire edits the index, and it must never
             # touch the lane's real llamp.md
-            (lamp / "llamp.md").write_text((LANE / "llamp.md").read_text(encoding="utf-8"),
-                                           encoding="utf-8")
+            index_text = (LANE / "llamp.md").read_text(encoding="utf-8")
+            # The retire target is an entry THIS test injects, not one the lane happens to ship:
+            # the public index is a skeleton of examples and a peer's private index is another list
+            # again, so naming any of them couples this suite to lane content (measured: retiring
+            # the skeleton to its 3 examples made the hardcoded target absent and the suite failed
+            # on a correct lane). `other` is whatever real entry the copy does hold, so the
+            # "only the clicked one left" assertion travels too.
+            target = "fixture-tool"
+            fbin = lamp / "bin" / "fixture_tool.py"
+            fbin.write_text('#!/usr/bin/env python3\n"""fixture: exists only to be retired"""\n',
+                            encoding="utf-8")
+            fbin.chmod(0o755)
+            shipped = [s.split("\n")[0].strip() for s in index_text.split("### ")[1:]]
+            other = next((n for n in shipped if n and n != target), "")
+            self.assertTrue(other, "the copied index has no entry at all: nothing to compare the retire against")
+            (lamp / "llamp.md").write_text(
+                index_text + "\n### fixture-tool\n"
+                "- what: fixture entry this suite injects, so the retire path has a target the lane need not ship\n"
+                "- when: only tests/test_tui_popup.py\n"
+                f"- bin: bin/{fbin.name}\n- tier: attested\n"
+                "- updated: 2026-12-01T00:00:00\n", encoding="utf-8")
             (lamp / "selftests").mkdir()
             for name in ("gguf-sections.py", "ksm-profit.py"):
                 (lamp / "selftests" / name).symlink_to(LANE / "selftests" / name)
@@ -94,7 +113,7 @@ class TestReviewPopup(unittest.TestCase):
             self.assertTrue(bundle.is_file(), "no bundle written")
 
             out = subprocess.run(
-                [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle)],
+                [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), "--retire", target],
                 env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=180)
             self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
             data = json.loads(out.stdout)
@@ -145,12 +164,12 @@ class TestReviewPopup(unittest.TestCase):
         #    the entry, its bin path becomes a permanent decline, and only a human `add` brings
         #    it back. Nothing here is allowed to touch the lane's real llamp.md - the fixture
         #    was a copy, which is what makes this assertion meaningful.
-        self.assertIn("RETIRED cpt-lint", joined)
-        self.assertNotIn("### cpt-lint", retired_index)
-        self.assertIn("### ksm-profit", retired_index)          # only the clicked one left
+        self.assertIn(f"RETIRED {target}", joined)
+        self.assertNotIn(f"### {target}", retired_index)
+        self.assertIn(f"### {other}", retired_index)            # only the clicked one left
         self.assertIn("# llamp \u2014 small programs", retired_index)  # the header prose survives
         declined_paths = {d["path"] for d in retired_pend.get("declined", [])}
-        self.assertTrue(any("cpt-lint" in p or "cpt_lint" in p for p in declined_paths),
+        self.assertTrue(any(target in p or target.replace("-", "_") in p for p in declined_paths),
                         f"the retired bin was not tombstoned: {declined_paths}")
 
         # 5b. the redraw updates the ON-SCREEN list, not just the file. The dialog is a static
@@ -159,9 +178,9 @@ class TestReviewPopup(unittest.TestCase):
         #     entry was present in the first render and must be GONE from the re-shown one.
         joined_before = " ".join(data["texts"])
         joined_after = " ".join(data["textsAfter"])
-        self.assertIn("cpt-lint", joined_before, "the pre-click render should show cpt-lint")
-        self.assertNotIn("cpt-lint", joined_after,
-                        "cpt-lint is still on screen after the retire: the dialog did not redraw")
+        self.assertIn(target, joined_before, "the pre-click render should show the fixture entry")
+        self.assertNotIn(target, joined_after,
+                        f"{target} is still on screen after the retire: the dialog did not redraw")
         # and the header count the user reads drops by one, in the live view
         import re as _re
         m1 = _re.search(r"llamps \((\d+),", joined_before)

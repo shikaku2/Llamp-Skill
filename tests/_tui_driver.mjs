@@ -2,7 +2,7 @@
 // command's run(), and prints the dialog tree plus the toasts its click handlers produced,
 // as JSON, for `tests/test_tui_popup.py` to assert on.
 //
-// argv: [node, this file, <plugin bundle>]   and HOME must point at the fixture lane
+// argv: [node, this file, <plugin bundle>, --retire NAME]   and HOME must point at the fixture lane
 // (the plugin resolves everything through os.homedir(), which is the same trick `install`
 // uses, so no path is hardcoded here).
 import { pathToFileURL } from "node:url"
@@ -120,12 +120,16 @@ walk(dialog)
 
 const flagRow = clickables.find((c) => c.text.includes("REGISTERED as"))
 const plainRow = clickables.find((c) => c.text.includes("denied 2026-11-26"))
-const entryRow = clickables.find((c) => c.text.includes("cpt-lint"))
+// the entry to retire is named by the caller (--retire NAME), never hardcoded: the suite injects
+// its own fixture entry, so which entries the lane ships is not this driver's business.
+const rIdx = process.argv.indexOf("--retire")
+const retireTarget = rIdx > 0 && process.argv[rIdx + 1] ? process.argv[rIdx + 1] : "fixture-tool"
+const entryRow = clickables.find((c) => c.text.includes(retireTarget))
 const before = toasts.length
 if (flagRow) flagRow.attrs.onMouseDown({ button: 0 })
 if (plainRow) plainRow.attrs.onMouseDown({ button: 0 })
 // right-click an INSTALLED entry row: index-only retire + tombstone, the same permanent
-// human-only gesture pending rows use for deny. cpt-lint is chosen so no decline row
+// human-only gesture pending rows use for deny. The fixture names its target so no decline row
 // races a probe of the same name.
 if (entryRow) entryRow.attrs.onMouseDown({ button: 2 })
 await sleep(3200) // the decline probes AND the retire's probeAll(true) re-measure
@@ -150,5 +154,6 @@ console.log(JSON.stringify({
   textsAfter,
   clickables: clickables.map((c) => c.text.slice(0, 140)),
   toastsAfterClicks: toasts.slice(before),
+  retireTarget, entryRowFound: entryRow !== undefined,
 }, null, 1))
 process.exit(0)

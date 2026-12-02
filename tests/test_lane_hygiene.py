@@ -73,7 +73,10 @@ class TestEntryFields(unittest.TestCase):
         self.es = self.li.parse_index(INDEX)
 
     def test_the_index_parsed_something(self):
-        self.assertGreaterEqual(len(self.es), 5, "the index read as empty: parser drift")
+        # The public index is a SKELETON: the three examples TestCheckRouting below routes on.
+        # A full private index lives elsewhere on a machine, so the floor is the skeleton's own
+        # size - the point of this test is "the parser returned what is there", not "how many".
+        self.assertGreaterEqual(len(self.es), 3, "the index read as empty: parser drift")
 
     def test_only_known_fields_appear_in_entries(self):
         keys = set()

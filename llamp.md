@@ -51,48 +51,11 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 
 <!-- new entries go below this line; keep the field list exactly as above, one line per field -->
 
-### mine-st-logs
-- what: mines (prompt -> response) SFT pairs from the SillyTavern request journals, read-only source
-- when: building or refreshing an SFT/CPT corpus from chat journals; before writing another journal parser
-- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/mine_st_logs.py
-- selftest: selftests/mine-st-logs.py
-- tier: measured
-- notes: family: scripts/build_mix.py assembles the file this mines - the pair is the corpus pipeline, extend one before forking either
-- updated: 2026-11-30T22:37:21
-- bin-external: true
 
 
 
-### train-cost-model
-- what: cost model for a training rerun: FLOPs, wall hours and dollars from tokens x params x steps
-- when: before starting or re-pricing a training run, to decide whether it is worth its bill
-- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/train_cost_model.py
-- selftest: selftests/train-cost-model.py
-- tier: measured
-- updated: 2026-11-30T22:37:21
-- bin-external: true
 
 
-
-### cpt-lint
-- what: lints cpt.txt before it becomes a CPT corpus: every token of every row is trained, so a stray header or blank row becomes a label
-- when: any CPT corpus edit; before a CPT run reaches its first billed step
-- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/cpt_lint.py
-- selftest: selftests/cpt-lint.py
-- tier: measured
-- updated: 2026-11-30T22:37:21
-- bin-external: true
-
-
-
-### pod-exec
-- what: one RunPod REST v2 POST /v2/pods/{id}/exec call with the retries the API needs on 502/503/504
-- when: driving a pod from a script, when an API-only workflow replaces SSH
-- bin: ~/Dropbox/linuxbackup/apps/cpt-lora-dpo-trainer/scripts/pod_exec.py
-- selftest: selftests/pod-exec.py
-- tier: measured
-- updated: 2026-11-30T22:37:21
-- bin-external: true
 
 
 
