@@ -12,10 +12,12 @@ GGUF probe — needs a real file on this box (LLAMP_GGUF_SAMPLE / search roots):
      name. The probe holds its own transcription of the enum (the fixture pair is built from
      it), so a moved header or a renumbered enum shows up as a wrong or missing name rather
      than a silent integer. Which dtype a real file happens to hold is the file's business,
-     not the claim: the sample is chosen by size, so asserting one specific dtype would fail
-     when someone replaces the sample file with a legal file of another type (measured
-     2026-12-04: a 328 KB F32 control vector became the smallest file in the search root and
-     failed a hard "must contain BF16" check that the tool itself passed cleanly on)
+     not the claim: asserting one specific dtype would fail when someone replaces the sample
+     with a legal file of another type (measured 2026-12-04: a 328 KB F32 control vector landed
+     in the search root and failed a hard "must contain BF16" check that the tool itself passed
+     cleanly on). The sample is still chosen by size, but with a FLOOR — the smallest file at
+     least MIN_SAMPLE big, because these three claims are about a WEIGHT file: one tiny
+     non-weight GGUF must not become the only thing the live half of the probe measures
   3. self-compare says the payload is identical, and a file is NOT its own hash of metadata:
      `--compare A A` must report tensor-info AND payload identical.
 
@@ -69,15 +71,37 @@ TOOL = os.environ.get("GGUF_SECTIONS") or (_LANE if os.path.isfile(_LANE) else "
 SAMPLE = os.environ.get("LLAMP_GGUF_SAMPLE", "")
 
 
-def find_sample() -> str:
+# The live half of the probe asserts things that are only interesting about a WEIGHT file:
+# enough tensors to carry a dtype label, and a payload big enough that `--compare A A` streams
+# something real. Taking the SMALLEST .gguf gets that backwards — a legal 328 KB control vector
+# (measured 2026-12-04) out-smalls every quant sitting next to it, and would then be the only
+# thing the live claims measure. So the rule is the smallest file AT LEAST MIN_SAMPLE: big
+# enough to be weights, and still the SMALLEST such file, so the live half stays a second of
+# work (the account reads only headers; `--compare A A` streams the payload, which on this box
+# means 37 MB, not a 90 GB checkpoint dir). Nothing in the roots reaching the floor is a real
+# state, so the smallest is used anyway — with the size and the shortfall printed, so a reader
+# sees what was actually measured instead of inferring it from a filename.
+MIN_SAMPLE = 10 * 1024 * 1024
+
+
+def find_sample() -> tuple:
+    """(path, size, reached_floor) for the live GGUF to probe; () when the box has none.
+
+    LLAMP_GGUF_SAMPLE=<path> pins the file outright — the escape hatch for a box whose roots
+    hold only tiny, or only enormous, GGUFs; its size still decides `reached_floor`.
+    LLAMP_GGUF_ROOTS (colon-separated) REPLACES the defaults below: they are only where GGUFs
+    tend to sit on a box that has any, and a peer's roots are their own. A miss is honest: the
+    probe reports NO SAMPLE and exits 2, which `selftest` shows as skipped, never as passed.
+    """
     if SAMPLE and os.path.exists(SAMPLE):
-        return SAMPLE
-    # LLAMP_GGUF_ROOTS (colon-separated) REPLACES the defaults below: they are only where GGUFs
-    # tend to sit on a box that has any, and a peer's roots are their own. A miss is honest:
-    # the probe reports NO SAMPLE and exits 2, which `selftest` shows as skipped, never as passed.
+        try:
+            s = os.path.getsize(SAMPLE)
+        except OSError:
+            return ()
+        return SAMPLE, s, s >= MIN_SAMPLE
     env_roots = [r for r in os.environ.get("LLAMP_GGUF_ROOTS", "").split(":") if r]
     roots = env_roots if env_roots else ["/mnt/nvme/models", os.path.expanduser("~/models")]
-    best = None
+    smallest = floored = None
     for root in roots:
         if not os.path.isdir(root):
             continue
@@ -89,9 +113,12 @@ def find_sample() -> str:
                         s = os.path.getsize(p)
                     except OSError:
                         continue
-                    if best is None or s < best[1]:
-                        best = (p, s)
-    return best[0] if best else ""
+                    if smallest is None or s < smallest[1]:
+                        smallest = (p, s)
+                    if s >= MIN_SAMPLE and (floored is None or s < floored[1]):
+                        floored = (p, s)
+    pick = floored or smallest
+    return (pick[0], pick[1], floored is not None) if pick else ()
 
 
 def run(args: list) -> subprocess.CompletedProcess:
@@ -515,13 +542,16 @@ def main() -> int:
     for n in st_notes + gg_notes:
         print(n)
 
-    sample = find_sample()
-    if not sample:
+    found = find_sample()
+    if not found:
         print("NO SAMPLE: no .gguf found to probe \u2013 the GGUF half is skipped, NOT passed. "
               "Set LLAMP_GGUF_SAMPLE=<path> or fix the search roots. "
               "(The safetensors half did pass.)")
         return 2
-    print(f"sample: {sample}")
+    sample, sample_size, floored = found
+    print(f"sample: {sample}  ({sample_size:,} B"
+          + ("" if floored else f", under the {MIN_SAMPLE // 1048576} MiB floor: the roots hold "
+                               "no weight-sized GGUF, so the smallest was used") + ")")
 
     r = run([sample])
     if r.returncode != 0:
@@ -542,6 +572,9 @@ def main() -> int:
                      f" != size {nums['size']}")
     if nums["n_tensors"] <= 0:
         fails.append(f"n_tensors = {nums['n_tensors']}")
+    if nums["size"] != sample_size:
+        fails.append(f"the account says size {nums['size']} for {sample}, but os.path.getsize says "
+                     f"{sample_size}: the probe would be naming one file and measuring another")
 
     r2 = run(["--tensors", sample])
     if r2.returncode != 0:

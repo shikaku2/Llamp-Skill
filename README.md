@@ -14,7 +14,7 @@ things together:
 | `bin/` | the programs, or paths to them where they already have a canonical home | source yes, binaries no |
 | `venvs/` | environments, created from `venvs/<name>.lock` | **lock only** — a venv hardcodes absolute paths, so copying one yields an env that points at another machine |
 | `SKILL.md` | the protocol: check the index before writing code, offer a script after using it | yes — install it as a skill |
-| `tests/` | unit tests for the bookkeeping CLI and for the lane's own hygiene | yes — and they run under `unittest-parallel`, which is itself an entry |
+| `tests/` | unit tests for the bookkeeping CLI, for the lane's own hygiene, and for the probes' helpers (which file a probe measures, for instance) | yes — and they run under `unittest-parallel`, which is itself an entry |
 
 No runtime, no dependency, no service. **llamp is markdown plus the programs it points at.**
 
@@ -174,8 +174,8 @@ re-register it. `--keep-searchable` skips the tombstone, so a script still sitti
 offered again. Re-adding is always a deliberate `add`.
 
 The plugin can run probes, and does: `llamp-index selftest --json` is deterministic subprocess
-fixtures with **zero model calls**, measured 2.4 s for this 3-entry skeleton (three probes, one of them
-running against a real GGUF on the box), so the sidebar can honestly say "3 llamps, **3** measured"
+fixtures with **zero model calls**, measured 2.5 s for this 3-entry skeleton (three probes, one of
+them running against a real 37 MB GGUF on the box), so the sidebar can honestly say "3 llamps, **3** measured"
 instead of "3 llamps". Verdicts are cached 20 s while `llamp.md` is
 unchanged and re-run after any approve, so the numbers on screen belong to the index on screen.
 Two panel states mean "unverified", and the UI refuses to dress either up as a measurement: `UNPROBED`
@@ -225,22 +225,28 @@ unittest-parallel -s . -t . -p 'test_*.py'
 python3 -m unittest tests.test_llamp_units
 ```
 
-Measured on this box: 37 tests, 1.1 s under the parallel runner and 1.6 s serial — and the lane
-therefore tests its own bookkeeping CLI with a program the lane indexes, which is the cheapest
-proof that the recipe in the entry's notes is real. What the suite covers:
+Measured on this box: 70 tests, 21.6 s under the parallel runner and 28.0 s serial. The wall time is
+the TUI module's (its 5 tests bundle the plugin with esbuild and take 21.5 s alone; the runner
+overlaps them with the other 65, which take 6.4 s) — and the lane therefore tests its own
+bookkeeping CLI with a program the lane indexes, which is the cheapest proof that the recipe in
+the entry's notes is real. What the suite covers:
 
 | module | covers |
 |---|---|
 | `test_llamp_rules.py` | the protocol batteries: supersede, UPDATE-refusal, deny tombstones, byte-identity folding, install semantics, probe verdict vocabulary |
 | `test_llamp_units.py` | the helpers: index-relative path resolution, namesake containment, scoring weights, doc-line extraction, `_probe` states, `add`/`update` refusals and section rewrites |
 | `test_lane_hygiene.py` | the lane against itself: no personal `~/home/…` paths in public files, every entry's `bin`/`selftest` resolves, only known fields appear, every file compiles, and `check` still routes a real task sentence to the right entry |
+| `test_tui_popup.py` | the review popup tested AS a surface: esbuild bundles the real `opencode/llamp-review/tui.tsx`, a driver runs `/llamp` against a fixture HOME, and the rendered dialog tree, the toasts, the row ordering and the empty-queue state come back as JSON |
+| `test_gguf_probe_sample.py` | the GGUF probe's sample chooser: a weight-sized file wins over a smaller non-weight GGUF, the floor boundary is at-or-above `MIN_SAMPLE`, a box with only small GGUFs falls back and says so, a pinned sample outranks the search, an unreadable pin is a miss rather than a crash, and an empty root exits 2 (NO SAMPLE) instead of 0 |
 
-That last row is the guard that keeps a public repo public: a username sneaking back into a doc
-line fails a test rather than ending up on a peer's clone. It found a real bug when it was written:
-`add`/`update` compared the bin against the CLI's OWN `bin/` dir instead of the index being
+`test_lane_hygiene.py` is the guard that keeps a public repo public: a username sneaking back into a
+doc line fails a test rather than ending up on a peer's clone. It found a real bug when it was
+written: `add`/`update` compared the bin against the CLI's OWN `bin/` dir instead of the index being
 edited, so `--bin bin/x` on a foreign `--index` wrote a self-contradicting pair
 (`bin: bin/x` + `bin-external: true`) — clone portability was quietly broken for anyone whose
-lane lived elsewhere.
+lane lived elsewhere. `test_gguf_probe_sample.py` is the guard for the other kind of drift: a probe
+whose live claims silently stop measuring what they claim to, because the file it picked changed
+underneath it.
 
 ## Why the checks are dumb on purpose
 

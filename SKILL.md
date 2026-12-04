@@ -63,6 +63,12 @@ One `### name` section, one field per line. Keep the field names exactly:
    a broken build) is normal and the probe is what makes it visible; **2** COULD NOT MEASURE *HERE*,
    shown as `NO SAMPLE` — no sample file or no privilege, a fact about the machine and not about the bin:
    go get the sample (`LLAMP_GGUF_SAMPLE=<path>`, `LLAMP_GGUF_ROOTS=…`) instead of demoting a working tool.
+   A probe that SEARCHES for its sample owns one more failure mode: the file it picks can change
+   underneath it, and then a claim about the sample fails while the bin is fine. Name the size rule,
+   give it a floor, and print what was measured — `selftests/gguf-sections.py` takes the smallest
+   .gguf at least 10 MiB (big enough to be weights: a 328 KB control vector became the smallest file
+   in its root and it was the CLAIM that failed), prints path plus byte size, and
+   `tests/test_gguf_probe_sample.py` guards the chooser.
    An entry with no probe has a tier that is a claim, not a measurement. (This contract is *not* restated
    in the approve-time section below — read it once here.)
 4. **A probe may BE the unit suite.** When the program is Python, `selftests/<name>.py` can run
@@ -157,7 +163,7 @@ put it, and the resolved bin path is declined so the sweep cannot re-register it
 (dimmed, but clickable: a click probes the entry that owns the path when there is one, else reports
 whether the file survives; it never un-denies). It never edits `llamp.md`: each click calls `llamp-index pending
 approve|deny N`, the same gate you would type. It can also run probes — `llamp-index selftest
---json` is deterministic fixtures with zero model calls, 2.4 s for this three-entry skeleton — which is
+--json` is deterministic fixtures with zero model calls, 2.5 s for this three-entry skeleton — which is
 what lets the sidebar say "3 llamps, **3** measured" honestly. Verdicts cache for 20 s while `llamp.md` is
 unchanged and re-run after any approve. The CLI's machine states (OK / NO PROBE / STALE / BROKEN /
 NO SAMPLE) stay in `--json`; the panel re-labels them and lets COLOUR say *act on this* vs *fine as is*:
