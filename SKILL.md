@@ -54,8 +54,9 @@ One `### name` section, one field per line. Keep the field names exactly:
    at `bin/<name>`, index it RELATIVE (`bin: bin/<name>`), and leave a symlink at the old path so the
    command keeps working and there is still one copy of the file. Both forms are live: `gguf-sections`
    and `ksmprofit.py` are tracked in the lane (`~/.local/bin/gguf-sections` and `~/ksmprofit.py` are
-   symlinks into it), while the five `cpt-lora-dpo-trainer/scripts/*` entries point at that repo, which
-   owns their fixes.
+   symlinks into it), while `unittest-parallel` points at pipx's install (`~/.local/bin/unittest-parallel`,
+   its venv under `~/.local/share/pipx/venvs/`), which owns its fixes: the lane indexes the command and
+   vendors nothing.
 3. **Probe before trusting.** A `selftest` runs the bin on a real sample and reports its own code —
    the one **Exit contract** every probe obeys: **0** verified; **1** FAILED, shown as `STALE` — do not
    use that llamp until the bin or its probe is fixed, since drift (a moved path, a renumbered enum,
@@ -132,8 +133,9 @@ judgements are human/LLM, made at the `approve` prompt — the CLI never makes t
    a pinned model pack); when it MUTATES or EXPORTS on any argument (measured: `export_adapter_gguf.sh
    --help` ran a full 26B LoRA->GGUF conversion, because none of these tools treat `--help` as a stop
    flag); or when there is no second likely caller. A `~/…` tilde default is fine — an absolute
-   machine path in the *run* path is not. `cpt-lint`/`pod-exec`/`mine-st-logs` (the latter two "hits"
-   are docstring examples) pass this gate; the export runner did not, and was retired.
+   machine path in the *run* path is not. `gguf-sections`/`ksm-profit`/`unittest-parallel` pass this gate
+   (tilde or relative homes, no export on `--help`, each with a second likely caller); the export runner
+   did not, and was retired.
 2. **Probe it to `measured`** — only for entries that pass the gate. Declare `- selftest: selftests/<name>.py`.
    A probe resolves its OWN bin (env override -> PATH -> the entry's tilde default), because `selftest`
    runs it as a bare subprocess and never passes the bin path in; it must obey the **Exit contract** in
@@ -146,8 +148,8 @@ judgements are human/LLM, made at the `approve` prompt — the CLI never makes t
 
 ## The human surface (optional TUI plugin)
 
-`opencode/llamp-review/tui.tsx` puts the lane in the TUI sidebar — `LLAMP 27 skills · 6 llamps
-(1 measured) · 3 pending` — and a click opens three sections, in the order the work happens:
+`opencode/llamp-review/tui.tsx` puts the lane in the TUI sidebar — `LLAMP 27 skills · 3 llamps
+(3 measured) · 0 pending` — and a click opens three sections, in the order the work happens:
 **pending** first (left-click approve, right-click deny), then the **index** itself (one line per
 entry: probe state, tier, bin; left-click re-probes that entry, right-click RETIRES it — `retire --name`
 is index-only + tombstone: the section leaves `llamp.md`, the bin file stays where its canonical home
@@ -155,8 +157,8 @@ put it, and the resolved bin path is declined so the sweep cannot re-register it
 (dimmed, but clickable: a click probes the entry that owns the path when there is one, else reports
 whether the file survives; it never un-denies). It never edits `llamp.md`: each click calls `llamp-index pending
 approve|deny N`, the same gate you would type. It can also run probes — `llamp-index selftest
---json` is deterministic fixtures with zero model calls, 0.22 s for six entries — which is what lets
-the sidebar say "6 llamps, **1** measured" honestly. Verdicts cache for 20 s while `llamp.md` is
+--json` is deterministic fixtures with zero model calls, 2.4 s for this three-entry skeleton — which is
+what lets the sidebar say "3 llamps, **3** measured" honestly. Verdicts cache for 20 s while `llamp.md` is
 unchanged and re-run after any approve. The CLI's machine states (OK / NO PROBE / STALE / BROKEN /
 NO SAMPLE) stay in `--json`; the panel re-labels them and lets COLOUR say *act on this* vs *fine as is*:
 **PROBE OK** (green, a probe passed here) / **UNPROBED** (amber — the entry declared no probe, NORMAL

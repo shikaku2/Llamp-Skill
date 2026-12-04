@@ -222,6 +222,12 @@ DTYPE_NAME, DTYPE_SOURCE = load_ggml_types()
 FLAT_BYTES = {"F32": 4, "F16": 2, "BF16": 2, "F64": 8,
               "I8": 1, "I16": 2, "I32": 4, "I64": 8}
 
+# GGUF is a container, not a kind of file. `general.architecture` says which llama.cpp loader
+# reads it, and some values are not weight files at all: a control vector is a per-layer F32
+# direction written by tools/cvector-generator and consumed by --control-vector. Reported as
+# `kind:`, so a 328 KB control vector is never mistaken for a small quantized model.
+CV_KINDS = {"controlvector": "control vector"}
+
 # KV value type -> struct code for the fixed-size scalars
 CODE = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
         10: "Q", 11: "q", 12: "d"}
@@ -627,7 +633,10 @@ def parse_gguf(path):
                           offset=off, span=span, size=implied)
 
     known = n_quantized == 0
+    arch = kv_values.get("general.architecture")
+    arch = arch if isinstance(arch, str) else ""
     return dict(path=path, size=size, version=version, n_tensors=n_tensors, n_kv=n_kv,
+                arch=arch, kind=CV_KINDS.get(arch, arch),
                 kv_cost=kv_cost, kv_keys=kv_keys, kv_values=kv_values,
                 ti_start=ti_start, ti_end=ti_end, ti_bytes=ti_bytes,
                 align=align, align_declared=alignment is not None, pad_before=pad_before,
@@ -682,6 +691,8 @@ def report(d):
     print(d["path"])
     line("size", d["size"])
     line("format", d["format"])
+    if d.get("kind"):
+        line("kind", d["kind"])
     line("n_tensors", d["n_tensors"])
     acct = accounted(d)
     st = str(d["format"]).startswith("safetensors")
@@ -722,6 +733,16 @@ def report(d):
                                  f"tensor(s) whose block sizes this reader does not assume")
         line("payload", f"{d['data_region']} B  (gguf-sections --sha {d['path']} to hash)")
         line("dtypes", ", ".join(d["dtypes"]))
+        if d.get("kind") == "control vector":
+            line("kind of file", "llama.cpp control vector, not a weight file. "
+                                 "cvector-generator writes it (general.architecture=controlvector, "
+                                 "controlvector.layer_count, .model_hint) and llama.cpp reads it with "
+                                 "--control-vector / --control-vector-scaled / "
+                                 "--control-vector-layer-range; the loader requires every tensor be "
+                                 "named direction.<layer>, 1-D, F32, with layer in 1..n_layer")
+        elif d.get("arch"):
+            line("kind of file", f"declares general.architecture={d['arch']}: that is what decides "
+                                 f"which llama.cpp loader reads it")
         if not d["align_declared"]:
             line("note", "general.alignment absent, assumed 32")
         if DTYPE_SOURCE is None:

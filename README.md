@@ -132,7 +132,7 @@ someone's wrong conclusion.
 | form | meaning | examples |
 |---|---|---|
 | `bin: bin/ksmprofit.py` — RELATIVE to the index | the lane owns the source: versioned in this repo, and a clone resolves it inside its own checkout. The command on the box is a **symlink** into the lane, so there is still exactly one copy of the file | `gguf-sections` (`~/.local/bin/gguf-sections` → `bin/gguf-sections`), `ksm-profit` (`~/ksmprofit.py` → `bin/ksmprofit.py`) |
-| `bin: /abs/path` (or `~/…`) with `bin-external: true` | the program has a home the lane does not own; the index records that path, and the original owns its bug fixes | the five `cpt-lora-dpo-trainer/scripts/*` entries |
+| `bin: /abs/path` (or `~/…`) with `bin-external: true` | the program has a home the lane does not own; the index records that path, and the original owns its bug fixes | `unittest-parallel` (`bin: ~/.local/bin/unittest-parallel`) — pipx owns the command *and* its venv, so the lane indexes where it lives and vendors nothing |
 
 `llamp-index selftest` proves the first form survives a clone: copy this repo to a fresh directory
 and run `--index <clone>/llamp.md selftest` — both in-lane bins resolve against the index, not against
@@ -155,7 +155,7 @@ A script written in session A is invisible to session B unless something swept t
 in between — and the 7-day `tmpfiles` clock started when you wrote it, not when you indexed it. So
 `llamp-index pending refresh` walks `/tmp/opencode` and `~/.cache/opencode/tmp`, drops declines and
 already-indexed bins, and writes `~/.agents/llamp/pending.json`. `opencode/llamp-review/tui.tsx` shows
-the counts in the sidebar (`LLAMP 27 skills · 7 llamps (2 measured) · 3 pending`) and a click opens
+the counts in the sidebar (`LLAMP 27 skills · 3 llamps (3 measured) · 0 pending`) and a click opens
 three sections, in the order the work happens:
 
 | section | what a click does |
@@ -174,9 +174,9 @@ re-register it. `--keep-searchable` skips the tombstone, so a script still sitti
 offered again. Re-adding is always a deliberate `add`.
 
 The plugin can run probes, and does: `llamp-index selftest --json` is deterministic subprocess
-fixtures with **zero model calls**, measured 0.55 s for this 7-entry index (two probes, one of them
-running against a real 37 MiB GGUF), so the sidebar can honestly say "7 llamps, **2** measured"
-instead of "7 llamps". Verdicts are cached 20 s while `llamp.md` is
+fixtures with **zero model calls**, measured 2.4 s for this 3-entry skeleton (three probes, one of them
+running against a real GGUF on the box), so the sidebar can honestly say "3 llamps, **3** measured"
+instead of "3 llamps". Verdicts are cached 20 s while `llamp.md` is
 unchanged and re-run after any approve, so the numbers on screen belong to the index on screen.
 Two panel states mean "unverified", and the UI refuses to dress either up as a measurement: `UNPROBED`
 (amber — the entry never declared a probe, so its tier is a claim; the CLI's `--json` still calls this

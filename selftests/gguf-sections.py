@@ -8,9 +8,14 @@ GGUF probe — needs a real file on this box (LLAMP_GGUF_SAMPLE / search roots):
   1. byte accounting closes:  24 + kv_cost + ti_bytes + pad_before == data_start
                               data_start + data_region          == size
      (the tool's own rule: "size - accounted = 0"; if a section parser drifts, this breaks)
-  2. dtype labels resolve: the enum table must still map this file's dtype to BF16
-     (it is read live from llama.cpp's ggml.h, so a moved header or a renumbered enum shows
-     up here as a wrong label rather than a silent integer)
+  2. dtype labels resolve: every dtype number THIS sample carries must print as its ggml.h
+     name. The probe holds its own transcription of the enum (the fixture pair is built from
+     it), so a moved header or a renumbered enum shows up as a wrong or missing name rather
+     than a silent integer. Which dtype a real file happens to hold is the file's business,
+     not the claim: the sample is chosen by size, so asserting one specific dtype would fail
+     when someone replaces the sample file with a legal file of another type (measured
+     2026-12-04: a 328 KB F32 control vector became the smallest file in the search root and
+     failed a hard "must contain BF16" check that the tool itself passed cleanly on)
   3. self-compare says the payload is identical, and a file is NOT its own hash of metadata:
      `--compare A A` must report tensor-info AND payload identical.
 
@@ -36,8 +41,11 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
   10. the ggml.h search picks the FRESHEST header even when stale checkouts outnumber it — the
      regression probe for the per-pattern candidate cap that dropped a box's live llama.cpp
      tree and printed Q2_0 as a bare `type42`
+  11. a control-vector GGUF (cvector-generator's output) is accounted like any other file and
+     NAMED as what it is: `kind:` comes from general.architecture, plus the note that its
+     tensors are direction.<layer> F32 directions read by --control-vector, not weights
 
-Probes 1-3 need a real .gguf; probes 4-10 build their own fixtures and always run.
+Probes 1-3 need a real .gguf; probes 4-11 build their own fixtures and always run.
 
 Exit codes: 0 ok | 1 probe FAILED (the llamp is STALE, do not trust it) | 2 NO SAMPLE (skipped,
 loudly - a pass is never claimed for a probe that did not run).
@@ -297,29 +305,40 @@ def st_probe(tmp: str) -> tuple:
     return fails, notes
 
 
-def build_gguf(path: str, plan: list) -> None:
+def build_gguf(path: str, plan: list, kv: list = ()) -> None:
     """Write a minimal GGUF v3 from a tensor plan: [(name, dims, dtype_int, payload_bytes)].
 
-    n_kv = 0 (these probes are about the tensor side) and offsets are contiguous and
-    payload-relative, which is how a real GGUF lays them out too — the accountant treats a
+    kv is ((key, kind, value), …) with kind "s" (string) or "i" (int32); a control vector is
+    only recognisable from its `general.architecture` KV, so the KV side has to be writable.
+    With kv empty, n_kv = 0 (these probes are about the tensor side) and offsets are contiguous
+    and payload-relative, which is how a real GGUF lays them out too — the accountant treats a
     tensor's room as the gap to the next start, so a plan with exact gaps needs no padding
     between tensors, only the alignment pad before the data region.
     """
+    def s(x: str) -> bytes:
+        return struct.pack("<Q", len(x)) + x.encode()
+
+    kvb = b""
+    for key, kind, val in kv:
+        if kind == "s":
+            kvb += s(key) + struct.pack("<I", 8) + s(val)
+        else:
+            kvb += s(key) + struct.pack("<I", 4) + struct.pack("<i", val)
     infos, payloads, off = b"", b"", 0
     for name, dims, dt, blob in plan:
         # GGUF strings are u64 length + bytes; tensor info is
         # name | n_dims:u32 | dims:u64[n_dims] | type:u32 | offset:u64
-        infos += struct.pack("<Q", len(name)) + name.encode()
+        infos += s(name)
         infos += struct.pack("<I", len(dims))
         for d in dims:
             infos += struct.pack("<Q", d)
         infos += struct.pack("<I", dt) + struct.pack("<Q", off)
         payloads += blob
         off += len(blob)
-    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(plan)) + struct.pack("<Q", 0)
-    pad = (-len(head) - len(infos)) % 32
+    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(plan)) + struct.pack("<Q", len(kv))
+    pad = (-len(head) - len(kvb) - len(infos)) % 32
     with open(path, "wb") as f:
-        f.write(head + infos + b"\0" * pad + payloads)
+        f.write(head + kvb + infos + b"\0" * pad + payloads)
 
 
 # enum ggml_type as llama.cpp numbers it (ggml/include/ggml.h): retired numbers 4 and 5 stay
@@ -425,9 +444,47 @@ def synth_gguf_probe(tmp: str) -> tuple:
         fails.append("the freshest ggml.h in the fixture was not chosen: dtype 42 printed "
                      f"unresolved ({out.strip().splitlines()[-1][:120] if out.strip() else ''}). "
                      "A per-pattern candidate cap is the usual cause.")
+    # ---- 11. a control-vector GGUF is accounted like one and NAMED as one
+    # cvector-generator writes general.architecture=controlvector + controlvector.layer_count
+    # + .model_hint, and one F32 1-D `direction.<layer>` tensor per layer. The byte accountant
+    # reads it correctly already; what a caller needs is to be TOLD, so 328 KB of per-layer
+    # directions is not mistaken for a small quantized model.
+    cv_kv = [("general.architecture", "s", "controlvector"),
+             ("controlvector.model_hint", "s", "probench"),
+             ("controlvector.layer_count", "i", 3)]
+    cv_plan = [(f"direction.{i}", [64], 0, bytes(256)) for i in (1, 2, 3)]
+    cv_path = os.path.join(tmp, "cvec.gguf")
+    build_gguf(cv_path, cv_plan, cv_kv)
+    r = run([cv_path])
+    out = r.stdout + r.stderr
+    if r.returncode != 0:
+        fails.append(f"account on the control-vector fixture rc={r.returncode}: {out[:200]}")
+    else:
+        nums = numbers(out)
+        lhs = 24 + nums.get("kv_cost", 0) + nums.get("ti_bytes", 0) + nums.get("pad_before", 0)
+        if "control vector" not in out:
+            fails.append("the control-vector fixture was not reported as a control vector: "
+                         f"{out.splitlines()[:4]}")
+        if "not a weight file" not in out:
+            fails.append("the control-vector note did not say what the file is FOR "
+                         "(direction.<layer> tensors, --control-vector)")
+        if lhs != nums.get("data_start") or nums.get("data_start", 0) + nums.get("data_region", 0) != nums.get("size", 0):
+            fails.append(f"accounting does not close on the control-vector fixture "
+                         f"({lhs} vs data_start {nums.get('data_start')}, size {nums.get('size')})")
+    r = run(["--keys", cv_path])
+    for key, _k, _v in cv_kv:
+        if key not in r.stdout:
+            fails.append(f"--keys lost {key} on the control-vector fixture: {r.stdout[:200]}")
+    r = run(["--tensors", cv_path])
+    if r.returncode != 0 or sum(1 for n in cv_plan if n[0] in r.stdout) != len(cv_plan):
+        fails.append("--tensors did not list every direction.* tensor on the control-vector fixture")
+    if "kind" in run([a_path]).stdout:
+        fails.append("a fixture with no general.architecture grew a `kind` line out of nothing")
     notes.append("GGUF fixtures: --same-tensors classified identical/differing/mismatched/"
                  "one-sided and located the first differing byte; five stale ggml.h copies "
                  "plus one fresh tree still resolved dtype 42 as Q2_0")
+    notes.append("plus a control-vector fixture (KV + 3 direction.* F32 tensors): accounted, "
+                 "named as a control vector and not a weight file, its 3 KV keys readable")
     return fails, notes
 
 
@@ -489,8 +546,30 @@ def main() -> int:
     r2 = run(["--tensors", sample])
     if r2.returncode != 0:
         fails.append(f"--tensors rc={r2.returncode}: {r2.stderr.strip()[:160]}")
-    elif not re.search(r"\bBF16\b", r2.stdout):
-        fails.append("--tensors resolved no BF16 label on a BF16 file: the dtype enum lookup broke")
+    else:
+        # Sample-agnostic on purpose: every dtype this file carries must appear as a name from
+        # the probe's own transcription of ggml.h, which this probe maintains independently of
+        # the bin's table. An unresolved number (`type42`) or a wrong name fails here.
+        want = {n for _i, n in _GGML_NAMES}
+        labels = set(re.findall(r"\b(?:F\d+|I\d+|Q\d+[A-Za-z0-9_]*|IQ[0-9A-Z_]+|BF16|TQ\d_\d"
+                                r"|MXFP4|NVFP4|F8_E4M3)\b", r2.stdout))
+        if not labels:
+            fails.append(f"--tensors printed no dtype label on {Path(sample).name}: the enum "
+                         f"lookup resolved nothing (unresolved numbers print as `typeN`)")
+        else:
+            bad = labels - want
+            if bad:
+                fails.append("--tensors printed dtype names not in ggml.h's enum: "
+                             + ", ".join(sorted(bad)))
+            summary = set()
+            for ln in r.stdout.splitlines():
+                m = re.match(r"^\s*dtypes\s+(.*)$", ln)
+                if m:
+                    summary = set(m.group(1).split())
+                    break
+            if summary and summary != labels:
+                fails.append(f"the dtypes summary {sorted(summary)} disagrees with the per-tensor "
+                             f"labels {sorted(labels)}")
 
     r3 = run(["--compare", sample, sample])
     if r3.returncode != 0:
