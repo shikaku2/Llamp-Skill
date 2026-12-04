@@ -20,7 +20,12 @@ PATH; one copy of the file, edited in the lane.
                                            the fact a reader or a script wants, the 151,643
                                            tokens themselves would bury hidden_size in --keys
                                            and turn --json into 15 MB of them
-  gguf-sections --tensors FILE|DIR [SUBSTR …]  per-tensor table: dims, dtype, offset, size
+  gguf-sections --tensors FILE|DIR [SUBSTR …]  per-tensor table: dims, dtype, offset, size,
+                                           span, and @file (the absolute byte a patch writes
+                                           at: data_start + offset)
+  gguf-sections --same-tensors A B [SUBSTR …]  which tensors are byte-identical between two
+                                           files whose layouts DIFFER — two quants of one
+                                           model, a re-export, a before/after an in-place edit
   gguf-sections --groups FILE|DIR [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
@@ -80,6 +85,10 @@ reports the payload region and each tensor's aligned span, labels the quantized 
 `unknown`, and closes the account at region level instead. A warning fires when a flat
 tensor's implied size is *bigger* than the room the file gives it — that is a real layout
 breakage, not padding.
+ Both formats declare offsets relative to the start of their own data region, so a tensor's
+ absolute byte is `data_start + offset`. That is what --tensors prints as `@file`, and what
+ --same-tensors seeks: two quants of one model start their payloads at different bytes, and
+ only the absolute one is seekable.
 
 The safetensors layout, as read here
 ------------------------------------
@@ -120,6 +129,11 @@ GGML_TYPE_SNAPSHOT = {
     41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3",
 }
 
+# Ceiling on how many ggml.h files get parsed when none is named explicitly. It bounds the
+# search, not the choice: see ggml_h_candidates() for why a smaller, per-pattern cap silently
+# loses the freshest header.
+CANDIDATE_CAP = 40
+
 def ggml_h_candidates():
     """Where a ggml.h may be, without baking in one machine's layout.
 
@@ -130,6 +144,13 @@ def ggml_h_candidates():
     A miss is not an error: the built-in enum table above answers every type this build has
     ever emitted, and only a NEW dtype number shows up as an unresolved integer - which is
     what `selftests/gguf-sections.py` checks, so drift is visible, not silent.
+
+    The bound is on the TOTAL list, never per pattern. Measured 2026-12-02 on a box with 16
+    headers under $HOME: `sorted(glob)[:4]` per pattern returned the four alphabetically-first
+    ones - all stale `~/backup/llama.cpp-*` copies - and silently dropped the live tree at
+    `~/llamacpp/llama.cpp`, so "most entries wins" could only choose a 34-entry header and
+    `Q2_0` (42) printed as a bare `type42` on a box whose freshest header names it. Capping
+    the whole list keeps the search bounded without sorting the fresh header away.
     """
     found = []
     home = os.path.expanduser("~")
@@ -137,9 +158,9 @@ def ggml_h_candidates():
                 f"{home}/*/llama.cpp*/include/ggml.h",
                 f"{home}/*/llama.cpp*/build*/ggml/include/ggml.h",
                 f"{home}/*/llama.cpp*/build*/include/ggml.h"):
-        found += sorted(glob.glob(pat))[:4]
+        found += sorted(glob.glob(pat))
     found += ["/usr/include/ggml.h", "/usr/local/include/ggml.h"]
-    return found
+    return found[:CANDIDATE_CAP]
 
 
 def parse_ggml_enum(path: str):
@@ -725,6 +746,10 @@ def compare(pa, pb):
     print(f"  tensor payload identical: {ha == hb}"
           f"   A {a['data_region']} B sha256 {ha[:16]}…"
           f"   B {b['data_region']} B sha256 {hb[:16]}…")
+    if not (same_tensors and ha == hb):
+        print("  (whole-file answers are False the moment a layout differs. For two quants of "
+              "one model, gguf-sections --same-tensors A B [SUBSTR] says which tensors still "
+              "match byte for byte.)")
     print(f"  size difference: {b['size'] - a['size']:+d} B")
     labels = [("KV metadata", "kv_cost"), ("tensor-info", "ti_bytes"),
               ("payload region", "data_region"), ("pad before data", "pad_before")]
@@ -763,6 +788,129 @@ def compare(pa, pb):
         print(f"  … and {len(diff_vals) - 12} more keys with different values")
 
 
+def compare_tensor_bytes(pa, at, pb, bt, span):
+    """(identical, byte index of the first difference) for one shared tensor, read in place.
+
+    2 MiB chunks: two 25 GiB models are compared by streaming, never by loading. The index
+    is what makes a diff actionable — "first difference at byte 0" is a different tensor,
+    "at byte 4,194,304" is the same tensor with one edited block.
+    """
+    fa, fb = open(pa, "rb", buffering=0), open(pb, "rb", buffering=0)
+    try:
+        fa.seek(at)
+        fb.seek(bt)
+        pos = 0
+        while pos < span:
+            n = min(1 << 21, span - pos)
+            x, y = fa.read(n), fb.read(n)
+            if x != y or len(x) != len(y):
+                for j in range(min(len(x), len(y))):
+                    if x[j] != y[j]:
+                        return False, pos + j
+                return False, pos + min(len(x), len(y))
+            pos += n
+        return True, None
+    finally:
+        fa.close()
+        fb.close()
+
+
+def shared_tensors(pa, pb, subs):
+    """Which tensors are byte-for-byte the same in two files whose overall layouts differ.
+
+    `--compare` answers "is this the same file" and stops at whole-file equality: two quants
+    of one model differ wholesale, so both of its headline answers are False even when the
+    tensors they share are identical. This mode asks the question an EDIT needs — "the patch I
+    am about to write at blk.22.hc_ffn_down, is it the same bytes in that other file?"
+    Measured 2026-12-02, Qwen3.8-Flash-Next IQ3_XXS vs coder-IQ1_M: --compare reports
+    tensor-info False and payload False, yet 17 of blk.22's 25 tensors match over 47.25 MiB,
+    and the 8 that do not are the MoE surface (that pair has 512 experts vs 256, so it is a
+    different variant, not one model at two quants).
+
+    Match is (dims, dtype, packed room); then the bytes, each tensor read at its own
+    data_start + offset for exactly its span. Nothing is dequantized, loaded, or re-saved.
+    SUBSTR filters tensor names the way --tensors does.
+    """
+    a, b = parse(pa), parse(pb)
+    for d, p in ((a, pa), (b, pb)):
+        if d.get("dir"):
+            raise SystemExit(f"--same-tensors takes two files; {p} is a checkpoint dir. "
+                             "Name one shard.")
+    ia, ib = a["tensor_info"], b["tensor_info"]
+
+    def keep(n):
+        return not subs or any(s.lower() in n.lower() for s in subs)
+
+    both = sorted(n for n in set(ia) & set(ib) if keep(n))
+    only_a = sorted(n for n in set(ia) - set(ib) if keep(n))
+    only_b = sorted(n for n in set(ib) - set(ia) if keep(n))
+    same, diff, mismatch, past_end = [], [], [], []
+    for name in both:
+        ta, tb = ia[name], ib[name]
+        if (ta["dims"], ta["dtype_name"], ta["span"]) != (tb["dims"], tb["dtype_name"], tb["span"]):
+            mismatch.append((name, ta, tb))
+            continue
+        at, bt = a["data_start"] + ta["offset"], b["data_start"] + tb["offset"]
+        if at + ta["span"] > a["size"] or bt + tb["span"] > b["size"]:
+            past_end.append(name)          # the table lies about this tensor: do not read it
+            continue
+        ok, where = compare_tensor_bytes(pa, at, pb, bt, ta["span"])
+        (same if ok else diff).append((name, ta, where))
+
+    same_b = sum(ta["span"] for name, ta, _ in same)
+    diff_b = sum(ta["span"] for name, ta, _ in diff)
+    print("comparing shared tensors, byte for byte")
+    print(f"  A {pa}  ({a['n_tensors']} tensors, payload at {a['data_start']:,}, {human(a['size'])})")
+    print(f"  B {pb}  ({b['n_tensors']} tensors, payload at {b['data_start']:,}, {human(b['size'])})")
+    if subs:
+        print(f"  filter: {' '.join(subs)}")
+    print(f"  same name+dims+dtype+room : {len(both)}   "
+          f"identical {len(same)} ({human(same_b)} read)   differ {len(diff)} ({human(diff_b)})")
+    print(f"  same name, dims/dtype/room differ : {len(mismatch)}")
+    print(f"  present in one file only : A {len(only_a)}  B {len(only_b)}")
+    if past_end:
+        print(f"  not compared, tensor bytes point past the end : {len(past_end)} "
+              f"({', '.join(past_end[:4])})")
+
+    if diff:
+        print("\n  -- differing --")
+        for name, ta, where in diff[:20]:
+            print(f"    {name:50} {ta['dtype_name']:8} {ta['span']:>13,} B   "
+                  f"first difference at byte {where:,}")
+        if len(diff) > 20:
+            print(f"    … and {len(diff) - 20} more")
+    if mismatch:
+        print("\n  -- same name, different dims / dtype / packed room --")
+        for name, ta, tb in mismatch[:20]:
+            print(f"    {name:50} A {'x'.join(map(str, ta['dims'])):18} {ta['dtype_name']:8} "
+                  f"{ta['span']:>13,}   B {'x'.join(map(str, tb['dims'])):18} {tb['dtype_name']:8} "
+                  f"{tb['span']:>13,}")
+        if len(mismatch) > 20:
+            print(f"    … and {len(mismatch) - 20} more")
+    if only_a or only_b:
+        print("\n  -- present in only one file --")
+        for n in only_a[:10]:
+            print(f"    A only: {n}")
+        if len(only_a) > 10:
+            print(f"    … and {len(only_a) - 10} more A-only")
+        for n in only_b[:10]:
+            print(f"    B only: {n}")
+        if len(only_b) > 10:
+            print(f"    … and {len(only_b) - 10} more B-only")
+    if same:
+        roll = {}
+        for name, ta, _ in same:
+            r = roll.setdefault(ta["dtype_name"], [0, 0])
+            r[0] += 1
+            r[1] += ta["span"]
+        print(f"\n  -- identical over all {len(same)} matched tensors "
+              f"({human(same_b)} read), by dtype --")
+        for dt, (c, n) in sorted(roll.items(), key=lambda kv: -kv[1][1]):
+            print(f"    {dt:8} {c:6} tensors  {human(n):>12}")
+    if not same and not diff:
+        print("\n  nothing matched on name+dims+room: these files share no comparable tensor.")
+
+
 def fmt_value(v):
     if isinstance(v, list):
         head = ", ".join(str(x) for x in v[:12])
@@ -782,15 +930,18 @@ def keys(d, subs):
 
 def tensors(d, subs):
     print(f"  {'tensor':50} {'dims':20} {'dtype':8} {'elems':>10} {'offset':>12} "
-          f"{'size':>12} {'span':>12}")
+          f"{'size':>12} {'span':>12} {'@file':>13}")
     for name in d["tensor_order"]:
         if subs and not any(s.lower() in name.lower() for s in subs):
             continue
         i = d["tensor_info"][name]
         dims = "x".join(str(x) for x in i["dims"])
         size = "unknown" if i["size"] is None else i["size"]
+        # A checkpoint dir has one data_start per shard, so its absolute byte is per-shard
+        # too and this column would be a sum of things that are not one number.
+        at = "-" if d.get("dir") else d["data_start"] + i["offset"]
         print(f"  {name:50} {dims:20} {i['dtype_name']:8} {i['n_elems']:>10} "
-              f"{i['offset']:>12} {size:>12} {i['span']:>12}")
+              f"{i['offset']:>12} {size:>12} {i['span']:>12} {at:>13}")
 
 
 def group_key(name):
@@ -882,9 +1033,9 @@ def groups(d, subs):
         print(f"    {g}.{tail:26} {parts}")
 
 
-USAGE = ("usage: gguf-sections FILE|DIR… | --compare A B | --keys FILE|DIR [SUBSTR…] | "
-         "--tensors FILE|DIR [SUBSTR…] | --groups FILE|DIR [SUBSTR…] | --sha FILE|DIR… | "
-         "--json FILE|DIR")
+USAGE = ("usage: gguf-sections FILE|DIR… | --compare A B | --same-tensors A B [SUBSTR…] | "
+         "--keys FILE|DIR [SUBSTR…] | --tensors FILE|DIR [SUBSTR…] | "
+         "--groups FILE|DIR [SUBSTR…] | --sha FILE|DIR… | --json FILE|DIR")
 
 
 def main():
@@ -898,6 +1049,10 @@ def main():
         if len(args) != 2:
             raise SystemExit("usage: gguf-sections --compare FILE_A FILE_B")
         compare(args[0], args[1])
+    elif mode == "--same-tensors":
+        if len(args) < 2:
+            raise SystemExit("usage: gguf-sections --same-tensors FILE_A FILE_B [SUBSTR …]")
+        shared_tensors(args[0], args[1], args[2:])
     elif mode in ("--keys", "--tensors", "--groups"):
         if not args:
             raise SystemExit(f"usage: gguf-sections {mode} FILE|DIR [SUBSTR …]")
@@ -915,7 +1070,10 @@ def main():
     elif mode == "--json":
         if not args:
             raise SystemExit("usage: gguf-sections --json FILE|DIR [--with-tensors]")
-        with_tensors = "--with-tensors" in args[1:]
+        # args here is already the remainder after the mode, so test the WHOLE list: a flag
+        # written before the path must not be silently dropped (that prints "omitted" and a
+        # script believes the table is there)
+        with_tensors = "--with-tensors" in args
         args = [a for a in args if a != "--with-tensors"]
         if len(args) != 1:
             raise SystemExit("usage: gguf-sections --json FILE|DIR [--with-tensors]")

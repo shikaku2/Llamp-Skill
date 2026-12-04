@@ -30,6 +30,15 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
      FLAT_TABLE entries is reported by its COUNT instead of flattened into --keys / --json —
      including one nested inside a small dict, where a tokenizer.json keeps 151k tokens
 
+  9. --same-tensors on a synthesized GGUF pair: the four cases a cross-quant comparison has
+     (identical / differing-with-position / same name at another dims-dtype-room / one-sided),
+     and a checkpoint dir refused
+  10. the ggml.h search picks the FRESHEST header even when stale checkouts outnumber it — the
+     regression probe for the per-pattern candidate cap that dropped a box's live llama.cpp
+     tree and printed Q2_0 as a bare `type42`
+
+Probes 1-3 need a real .gguf; probes 4-10 build their own fixtures and always run.
+
 Exit codes: 0 ok | 1 probe FAILED (the llamp is STALE, do not trust it) | 2 NO SAMPLE (skipped,
 loudly - a pass is never claimed for a probe that did not run).
 
@@ -216,6 +225,12 @@ def st_probe(tmp: str) -> tuple:
     j5f = json.loads(run(["--json", d5, "--with-tensors"]).stdout)
     if not isinstance(j5f.get("tensor_info"), dict) or len(j5f["tensor_info"]) != 1005:
         fails.append(f"--json --with-tensors gave {j5f.get('tensor_info')!r:.80} != 1005 tensors")
+    # the flag in front of the path must work too: silently dropping it prints the "omitted"
+    # string, and a script that asked for the table believes it got one
+    j5g = json.loads(run(["--json", "--with-tensors", d5]).stdout)
+    if not isinstance(j5g.get("tensor_info"), dict) or len(j5g["tensor_info"]) != 1005:
+        fails.append(f"--json --with-tensors before the path gave {j5g.get('tensor_info')!r:.80} "
+                     "!= 1005 tensors: the flag was ignored rather than honoured")
 
     # ---- --groups rolls tensors up by part
     out = run(["--groups", d4]).stdout
@@ -282,6 +297,140 @@ def st_probe(tmp: str) -> tuple:
     return fails, notes
 
 
+def build_gguf(path: str, plan: list) -> None:
+    """Write a minimal GGUF v3 from a tensor plan: [(name, dims, dtype_int, payload_bytes)].
+
+    n_kv = 0 (these probes are about the tensor side) and offsets are contiguous and
+    payload-relative, which is how a real GGUF lays them out too — the accountant treats a
+    tensor's room as the gap to the next start, so a plan with exact gaps needs no padding
+    between tensors, only the alignment pad before the data region.
+    """
+    infos, payloads, off = b"", b"", 0
+    for name, dims, dt, blob in plan:
+        # GGUF strings are u64 length + bytes; tensor info is
+        # name | n_dims:u32 | dims:u64[n_dims] | type:u32 | offset:u64
+        infos += struct.pack("<Q", len(name)) + name.encode()
+        infos += struct.pack("<I", len(dims))
+        for d in dims:
+            infos += struct.pack("<Q", d)
+        infos += struct.pack("<I", dt) + struct.pack("<Q", off)
+        payloads += blob
+        off += len(blob)
+    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(plan)) + struct.pack("<Q", 0)
+    pad = (-len(head) - len(infos)) % 32
+    with open(path, "wb") as f:
+        f.write(head + infos + b"\0" * pad + payloads)
+
+
+# enum ggml_type as llama.cpp numbers it (ggml/include/ggml.h): retired numbers 4 and 5 stay
+# missing, and the fixture pair is built from this list so the probe needs no llama.cpp.
+_GGML_NAMES = [
+    (0, "F32"), (1, "F16"), (2, "Q4_0"), (3, "Q4_1"), (6, "Q5_0"), (7, "Q5_1"), (8, "Q8_0"),
+    (9, "Q8_1"), (10, "Q2_K"), (11, "Q3_K"), (12, "Q4_K"), (13, "Q5_K"), (14, "Q6_K"),
+    (15, "Q8_K"), (16, "IQ2_XXS"), (17, "IQ2_XS"), (18, "IQ3_XXS"), (19, "IQ1_S"),
+    (20, "IQ4_NL"), (21, "IQ3_S"), (22, "IQ2_S"), (23, "IQ4_XS"), (24, "I8"), (25, "I16"),
+    (26, "I32"), (27, "I64"), (28, "F64"), (29, "IQ1_M"), (30, "BF16"), (34, "TQ1_0"),
+    (35, "TQ2_0"), (39, "MXFP4"), (40, "NVFP4"), (41, "Q1_0"), (42, "Q2_0"), (43, "F8_E4M3"),
+]
+
+
+def enum_text(pairs) -> str:
+    """One `enum ggml_type {…}` with exactly these entries."""
+    body = "\n".join(f"    GGML_TYPE_{n} = {i}," for i, n in pairs)
+    top = max(i for i, _ in pairs) + 1
+    return f"enum ggml_type {{\n{body}\n    GGML_TYPE_COUNT = {top},\n}};\n"
+
+
+# The fresh fixture header is deliberately BIGGER than any real one (the PROBE entries are
+# synthetic padding for the "most entries wins" rule). That is what makes the probe box-safe:
+# if some system header on some box beats it, that header has more enum entries than llama.cpp
+# had in 2026-11, and a header that new names 42 Q2_0 itself — so a pass is a pass either way.
+ENUM_FULL = enum_text(_GGML_NAMES + [(44 + i, f"PROBE{i}") for i in range(7)])
+ENUM_STALE = enum_text([p for p in _GGML_NAMES if p[0] < 41])
+
+
+def synth_gguf_probe(tmp: str) -> tuple:
+    """Returns (fails, notes). Synthesized GGUFs, so this half runs on any box.
+
+    Two things a real model file proved but only on a box that has one:
+
+      9.  --same-tensors classifies the four cases a cross-quant comparison has — identical,
+          differing (with where), same name at a different dims/dtype/room, and one-sided —
+          and refuses a checkpoint dir instead of summing per-shard data_starts.
+      10. the ggml.h search still picks the FRESHEST header when stale checkouts outnumber it.
+          Regression probe for the cap bug measured 2026-12-02: with HOME pointed at a fixture
+          holding five stale `llama.cpp-*` copies and one newer tree, a per-pattern `[:4]`
+          kept the four alphabetically-first stale headers, dropped the fresh one, and a
+          dtype-42 tensor printed as a bare `type42` on a box whose real header names it Q2_0.
+    """
+    fails, notes = [], []
+
+    # ---- 9. --same-tensors over a matched / mismatched / one-sided fixture pair
+    a_path = os.path.join(tmp, "pairA.gguf")
+    b_path = os.path.join(tmp, "pairB.gguf")
+    body = bytes(range(16))
+    build_gguf(a_path, [("a.w", [4], 0, body),                       # identical
+                        ("b.w", [4], 0, body),                       # differs at byte 5
+                        ("c.w", [4], 0, body),                       # B gives it dims [2,2]
+                        ("d.w", [2], 30, bytes(range(4)))])          # BF16, identical
+    bad = bytearray(body)
+    bad[5] ^= 0xFF
+    build_gguf(b_path, [("a.w", [4], 0, body),
+                        ("b.w", [4], 0, bad),
+                        ("c.w", [2, 2], 0, body),
+                        ("d.w", [2], 30, bytes(range(4))),
+                        ("e.w", [1], 0, bytes(range(4)))])           # only in B
+    r = run(["--same-tensors", a_path, b_path])
+    out = r.stdout + r.stderr
+    if r.returncode != 0:
+        fails.append(f"--same-tensors rc={r.returncode}: {out[:200]}")
+    for want in ("identical 2 (20 B read)", "differ 1 (16 B)",
+                 "same name, dims/dtype/room differ : 1",
+                 "present in one file only : A 0  B 1",
+                 "first difference at byte 5"):
+        if want not in out:
+            fails.append(f"--same-tensors did not report {want!r}: {out[:300]}")
+    for name, sect in (("b.w", "differing"), ("c.w", "different dims"), ("e.w", "B only")):
+        if name not in out or sect not in out:
+            fails.append(f"--same-tensors did not list {name} under {sect}")
+    st_dir = os.path.join(tmp, "stpair")
+    os.makedirs(st_dir)
+    build_st(os.path.join(st_dir, "model.safetensors"),
+             [("a.w", "F32", [2, 2], 0, 16)], 16)
+    r = run(["--same-tensors", st_dir, a_path])
+    if r.returncode == 0 or "checkpoint dir" not in (r.stdout + r.stderr):
+        fails.append("--same-tensors on a checkpoint dir did not refuse with a clear message")
+
+    # ---- 10. freshest-header choice, with HOME overridden so the fixture controls the search
+    fake_home = os.path.join(tmp, "home")
+    for i in "abcde":
+        d = os.path.join(fake_home, "backup", f"llama.cpp-{i}", "ggml", "include")
+        os.makedirs(d)
+        open(os.path.join(d, "ggml.h"), "w").write(ENUM_STALE)
+    d = os.path.join(fake_home, "newer", "llama.cpp", "ggml", "include")
+    os.makedirs(d)
+    open(os.path.join(d, "ggml.h"), "w").write(ENUM_FULL)
+    q2 = os.path.join(tmp, "q2.gguf")
+    build_gguf(q2, [("t.w", [8], 42, bytes(18))])       # 42 = Q2_0 in the fresh header
+    env = dict(os.environ)
+    env["HOME"] = fake_home
+    for k in ("GGUF_SECTIONS_GGML_H", "LLAMA_CPP_DIR"):
+        env.pop(k, None)
+    r = subprocess.run([TOOL, "--tensors", q2], capture_output=True, text=True,
+                       timeout=240, env=env)
+    out = r.stdout + r.stderr
+    if r.returncode != 0:
+        fails.append(f"--tensors on the dtype-42 fixture rc={r.returncode}: {out[:200]}")
+    elif "Q2_0" not in out:
+        fails.append("the freshest ggml.h in the fixture was not chosen: dtype 42 printed "
+                     f"unresolved ({out.strip().splitlines()[-1][:120] if out.strip() else ''}). "
+                     "A per-pattern candidate cap is the usual cause.")
+    notes.append("GGUF fixtures: --same-tensors classified identical/differing/mismatched/"
+                 "one-sided and located the first differing byte; five stale ggml.h copies "
+                 "plus one fresh tree still resolved dtype 42 as Q2_0")
+    return fails, notes
+
+
 def main() -> int:
     fails = []
     if shutil.which(TOOL) is None and not os.path.isabs(TOOL):
@@ -293,6 +442,7 @@ def main() -> int:
     tmp = tempfile.mkdtemp(prefix="gguf-sections-selftest-")
     try:
         st_fails, st_notes = st_probe(tmp)
+        gg_fails, gg_notes = synth_gguf_probe(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if st_fails:
@@ -300,7 +450,12 @@ def main() -> int:
         for f in st_fails:
             print("  " + f)
         return 1
-    for n in st_notes:
+    if gg_fails:
+        print("STALE: gguf-sections synthesized-GGUF probe failed:")
+        for f in gg_fails:
+            print("  " + f)
+        return 1
+    for n in st_notes + gg_notes:
         print(n)
 
     sample = find_sample()
