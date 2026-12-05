@@ -225,9 +225,9 @@ unittest-parallel -s . -t . -p 'test_*.py'
 python3 -m unittest tests.test_llamp_units
 ```
 
-Measured on this box: 70 tests, 21.6 s under the parallel runner and 28.0 s serial. The wall time is
-the TUI module's (its 5 tests bundle the plugin with esbuild and take 21.5 s alone; the runner
-overlaps them with the other 65, which take 6.4 s) — and the lane therefore tests its own
+Measured on this box: 104 tests, 22.4 s under the parallel runner and 31.5 s serial. The wall time is
+the TUI module's (its 5 tests bundle the plugin with esbuild and take 22.2 s alone; the runner
+overlaps them with the other 99, which cost 9.3 s serial) — and the lane therefore tests its own
 bookkeeping CLI with a program the lane indexes, which is the cheapest proof that the recipe in
 the entry's notes is real. What the suite covers:
 
@@ -237,7 +237,14 @@ the entry's notes is real. What the suite covers:
 | `test_llamp_units.py` | the helpers: index-relative path resolution, namesake containment, scoring weights, doc-line extraction, `_probe` states, `add`/`update` refusals and section rewrites |
 | `test_lane_hygiene.py` | the lane against itself: no personal `~/home/…` paths in public files, every entry's `bin`/`selftest` resolves, only known fields appear, every file compiles, and `check` still routes a real task sentence to the right entry |
 | `test_tui_popup.py` | the review popup tested AS a surface: esbuild bundles the real `opencode/llamp-review/tui.tsx`, a driver runs `/llamp` against a fixture HOME, and the rendered dialog tree, the toasts, the row ordering and the empty-queue state come back as JSON |
-| `test_gguf_probe_sample.py` | the GGUF probe's sample chooser: a weight-sized file wins over a smaller non-weight GGUF, the floor boundary is at-or-above `MIN_SAMPLE`, a box with only small GGUFs falls back and says so, a pinned sample outranks the search, an unreadable pin is a miss rather than a crash, and an empty root exits 2 (NO SAMPLE) instead of 0 |
+| `test_gguf_probe_sample.py` | the GGUF probe's sample ladder: a weight-sized file wins over a smaller non-weight GGUF, both window edges are asserted (at-or-above the floor, and a 10 GiB checkpoint loses to the pinned test model), a verified cached model is used without any socket step, a cached copy that does not hash is rejected and re-fetched, a fetched payload that does not hash leaves nothing behind, `LLAMP_GGUF_FETCH=0` forbids the download but not a verified cache, a pinned sample outranks the search, an unreadable pin is a miss rather than a crash, and an empty root exits 2 (NO SAMPLE) instead of 0 |
+| `test_gguf_remote.py` | the bin's URL mode, served from fixture bytes by injected `head`/`rng`: a remote GGUF account equals the local one number-for-number while fetching 65 KiB of a 4 MB file; one request for a file inside the window and contiguous, gapless ranges when the prefix grows past it; the transfer cap clamps the window instead of being overshot; a published digest is trusted only in 64-hex form and a 40-hex git blob hash is refused; the three shapes of a broken file print the three different messages; `--same-tensors` refuses a URL and says which command answers remotely |
+
+No test in the lane opens a socket. The remote path is asserted through `parse_remote(url, head=…, rng=…)`,
+which takes its two request shapes as arguments, and the probe's ladder through an injected fetcher and
+cache dir; the real HTTP behaviour they stand in for was measured against huggingface.co and is stated in
+the entry's notes. What a probe does claim live is opt-in (`LLAMP_GGUF_LIVE_TEST=1`) and otherwise prints
+`NOT MEASURED`, the same rule the bin follows when it deliberately left a payload on a server.
 
 `test_lane_hygiene.py` is the guard that keeps a public repo public: a username sneaking back into a
 doc line fails a test rather than ending up on a peer's clone. It found a real bug when it was

@@ -15,11 +15,20 @@ GGUF probe — needs a real file on this box (LLAMP_GGUF_SAMPLE / search roots):
      not the claim: asserting one specific dtype would fail when someone replaces the sample
      with a legal file of another type (measured 2026-12-04: a 328 KB F32 control vector landed
      in the search root and failed a hard "must contain BF16" check that the tool itself passed
-     cleanly on). The sample is still chosen by size, but with a FLOOR — the smallest file at
-     least MIN_SAMPLE big, because these three claims are about a WEIGHT file: one tiny
-     non-weight GGUF must not become the only thing the live half of the probe measures
-  3. self-compare says the payload is identical, and a file is NOT its own hash of metadata:
-     `--compare A A` must report tensor-info AND payload identical.
+     cleanly on). The sample is still chosen by size, but inside a WINDOW: because these three
+     claims are about a WEIGHT file, one tiny non-weight GGUF must not become the only thing the
+     live half measures, and neither must a 90 GB checkpoint whose payload `--compare A A` would
+     have to stream
+  3. --compare on real files: a file against itself says the payload is identical, and when both
+     pinned test models are cached it compares the PAIR — the same 288-wide llama architecture at
+     q4_0 and at q8_0 — and must report tensor-info False, payload False, and exactly the
+     +7,593,984 B the two files really differ by. A self-compare proves the tool calls identical
+     files identical; the pair proves it separates two real files by the right amount.
+
+ 3b. when the sample IS one of the pinned test models, every number the ladder measured with it is
+     asserted: tensor count, KV count and cost, tensor-info bytes, data_start, data_region, the dtype
+     set and general.architecture. A hub edit that moved one of them is a different file, and the
+     honest response is a FAIL naming which number moved.
 
 safetensors probe — synthesizes its own fixtures, so it runs on any box, no download:
 
@@ -47,13 +56,29 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
      NAMED as what it is: `kind:` comes from general.architecture, plus the note that its
      tensors are direction.<layer> F32 directions read by --control-vector, not weights
 
-Probes 1-3 need a real .gguf; probes 4-11 build their own fixtures and always run.
+ 12. (opt-in: LLAMP_GGUF_LIVE_TEST=1) the remote claims, pinned to numbers measured 2026-12-04: a
+     weight file read over HTTP byte ranges gives the SAME account as a local copy; it gets there
+     from about 1 MiB of a 19-27 MB file; the hub's published whole-file sha256 is the pinned digest,
+     so a local file and a remote one are proved identical with nothing downloaded; and two different
+     files report that difference with the payload line printing NOT MEASURED instead of guessing
+     False from bytes that were never transferred. Without the flag the section prints NOT MEASURED
+     and is not counted as a pass.
+
+Probes 1-3 need a real .gguf. The ladder is: an in-window file in the search roots, then the pinned
+ggml-org test model already cached and re-hashed (no socket), then that model fetched, then - only if
+the cache was empty and the fetch failed - the best local file whatever its size, flagged.
+Probes 4-11 build their own fixtures and always run. Probe 12 dials out only when opted in.
 
 Exit codes: 0 ok | 1 probe FAILED (the llamp is STALE, do not trust it) | 2 NO SAMPLE (skipped,
 loudly - a pass is never claimed for a probe that did not run).
 
-Env overrides: GGUF_SECTIONS=<path to the tool>, LLAMP_GGUF_SAMPLE=<path to any .gguf>.
+Env overrides: GGUF_SECTIONS=<path to the tool>; LLAMP_GGUF_SAMPLE=<path to any .gguf> pins the
+sample; LLAMP_GGUF_ROOTS=<colon-separated dirs> replaces the search roots;
+LLAMP_GGUF_CACHE_DIR=<dir> is where the test model is cached (read at startup);
+LLAMP_GGUF_FETCH=0 forbids the fetch, so the probe never opens a socket; LLAMP_GGUF_LIVE_TEST=1
+opts in to probe 12, the only claims that dial out for information rather than for a sample.
 """
+import hashlib
 import json
 import os
 import re
@@ -62,6 +87,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 # the lane's own copy when present (a clone probes its own checkout), else PATH.
@@ -71,34 +97,141 @@ TOOL = os.environ.get("GGUF_SECTIONS") or (_LANE if os.path.isfile(_LANE) else "
 SAMPLE = os.environ.get("LLAMP_GGUF_SAMPLE", "")
 
 
-# The live half of the probe asserts things that are only interesting about a WEIGHT file:
-# enough tensors to carry a dtype label, and a payload big enough that `--compare A A` streams
-# something real. Taking the SMALLEST .gguf gets that backwards — a legal 328 KB control vector
-# (measured 2026-12-04) out-smalls every quant sitting next to it, and would then be the only
-# thing the live claims measure. So the rule is the smallest file AT LEAST MIN_SAMPLE: big
-# enough to be weights, and still the SMALLEST such file, so the live half stays a second of
-# work (the account reads only headers; `--compare A A` streams the payload, which on this box
-# means 37 MB, not a 90 GB checkpoint dir). Nothing in the roots reaching the floor is a real
-# state, so the smallest is used anyway — with the size and the shortfall printed, so a reader
-# sees what was actually measured instead of inferring it from a filename.
+# The live claims are about a WEIGHT FILE, so the sample is picked by a WINDOW, not a preference:
+#   under MIN_SAMPLE  - a control vector, a vocab-only file, a stub. Legal files, wrong subject:
+#                       one of them out-smalls every quant in a model directory (measured
+#                       2026-12-04) and would then be the only thing the live half measures.
+#   over MAX_SAMPLE   - a checkpoint. The account stays cheap (headers only) but `--compare A A`
+#                       streams the payload, so probing one costs minutes and tens of gigabytes.
 MIN_SAMPLE = 10 * 1024 * 1024
+MAX_SAMPLE = 10 * 1024 * 1024 * 1024
+
+# Outside the window the probe reaches for samples it can name EXACTLY: ggml-org's own tiny-llamas
+# test models, both measured 2026-12-04 by fetching each once and reading it with this tool.
+# TWO on purpose: they are the same 288-wide llama architecture at two quantisations, which is the
+# cheapest real pair a `--compare` can be shown working on — identical 57 tensor names, identical
+# KV cost and tensor-info size, and the only differences are dtypes, the payload and the total
+# (+7,593,984 B). One file can only ever be compared with itself.
+TEST_MODELS = (
+    dict(name="stories15M-q4_0.gguf",
+         url="https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf",
+         sha256="6151b1929d7f5aa3385d9ddef3393e55587c0a55de661562322bc51dfda93a04",
+         bytes=19_077_344, tensors=57, n_kv=20, kind="llama", dtypes="F32, Q4_0, Q8_0",
+         kv_cost=723_777, ti_bytes=3_334, data_start=727_136, data_region=18_350_208),
+    dict(name="stories15M-q8_0.gguf",
+         url="https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q8_0.gguf",
+         sha256="2eda49203f2f044f3dddf29a7dd7cc861ef5a0340f518a19613d73ba6d9c06b6",
+         bytes=26_671_328, tensors=57, n_kv=20, kind="llama", dtypes="F32, Q8_0",
+         kv_cost=723_777, ti_bytes=3_334, data_start=727_136, data_region=25_944_192),
+)
+TEST_MODEL_SHA256 = TEST_MODELS[0]["sha256"]      # named for callers that want the pinned digest
+TEST_MODEL_BYTES = TEST_MODELS[0]["bytes"]        # of the first model, which is the usual sample
+# $HOME-relative on purpose: a public lane may not name one machine's path. LLAMP_GGUF_CACHE_DIR
+# moves it, and like every other knob here it is read at startup.
+CACHE_DIR = os.environ.get("LLAMP_GGUF_CACHE_DIR") or os.path.join(os.path.expanduser("~"),
+                                                                  ".cache", "llamp", "gguf-sections")
 
 
-def find_sample() -> tuple:
-    """(path, size, reached_floor) for the live GGUF to probe; () when the box has none.
+def sha256_of(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-    LLAMP_GGUF_SAMPLE=<path> pins the file outright — the escape hatch for a box whose roots
-    hold only tiny, or only enormous, GGUFs; its size still decides `reached_floor`.
-    LLAMP_GGUF_ROOTS (colon-separated) REPLACES the defaults below: they are only where GGUFs
-    tend to sit on a box that has any, and a peer's roots are their own. A miss is honest: the
-    probe reports NO SAMPLE and exits 2, which `selftest` shows as skipped, never as passed.
+
+def _http_get(url: str, dest: str) -> bool:
+    """stdlib urllib into a caller-named file, kept one call wide so the ladder gets tested with a
+    fake: no test in this lane opens a socket. False on any failure, saying which kind.
+
+    The download is the PROBE's runtime behaviour, not a test's: it happens once, into a cache,
+    and a box that cannot reach the hub degrades to NO SAMPLE rather than a guess.
+    """
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as out:
+            shutil.copyfileobj(r, out, 1 << 20)
+        return True
+    except Exception as exc:                      # offline, DNS, proxy, 404, captive portal
+        print(f"fetch failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+def usable(path: str, model: dict) -> bool:
+    try:
+        return os.path.getsize(path) == model["bytes"] and sha256_of(path) == model["sha256"]
+    except OSError:
+        return False
+
+
+def cached_test_model(model: dict, cache: str = None) -> tuple:
+    """(path, size, whence) if the pinned model is already on disk AND hashes right; () otherwise.
+    Opens no socket, so it is a step a test can exercise."""
+    path = os.path.join(cache or CACHE_DIR, model["name"])
+    if not os.path.exists(path):
+        return ()
+    if usable(path, model):
+        return path, os.path.getsize(path), "cached test model, sha256 verified"
+    print(f"REJECTING the cached {model['name']}: it is not sha256 {model['sha256']}, re-fetching")
+    os.remove(path)
+    return ()
+
+
+def fetch_test_model(model: dict, fetch=_http_get, cache: str = None) -> tuple:
+    """Download the pinned model into the cache and rename it only after the digest matches.
+
+    The download is the PROBE's runtime behaviour, not a test's: it happens once, and a box that
+    cannot reach the hub degrades to a smaller local file or NO SAMPLE rather than a guess.
+    `fetch` is a parameter so the ladder and the digest check get exercised with a fake: no test in
+    this lane opens a socket. LLAMP_GGUF_FETCH=0 forbids the fetch outright.
+    """
+    directory = cache or CACHE_DIR
+    path = os.path.join(directory, model["name"])
+    part = path + ".part"
+    if os.environ.get("LLAMP_GGUF_FETCH", "") == "0":
+        return ()
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as exc:
+        print(f"cannot write the sample cache {directory}: {exc}")
+        return ()
+    if not fetch(model["url"], part) or not usable(part, model):
+        if os.path.exists(part):
+            print(f"REJECTING the fetched {model['name']}: it is not "
+                  f"sha256 {model['sha256']} ({model['bytes']:,} B)")
+            os.remove(part)
+        return ()
+    os.replace(part, path)
+    return path, os.path.getsize(path), "fetched the test model, sha256 verified"
+
+
+def test_model(model: dict = None, fetch=_http_get, cache: str = None) -> tuple:
+    """(path, size, whence) for one pinned ggml-org test model: the cached copy if it hashes, else
+    a verified download, else (). `model` is a TEST_MODELS entry."""
+    model = model or TEST_MODELS[0]
+    return cached_test_model(model, cache) or fetch_test_model(model, fetch, cache)
+
+
+def find_sample(fetch=_http_get, cache: str = None) -> tuple:
+    """(path, size, in_window, whence) for the GGUF the live claims measure; () when there is none.
+
+    LLAMP_GGUF_SAMPLE=<path> pins the file outright and is never second-guessed, though its size is
+    still reported honestly. LLAMP_GGUF_ROOTS (colon-separated) REPLACES the default roots: they are
+    only where GGUFs tend to sit on a box that has any, and a peer's roots are their own. The ladder
+    is: an in-window local file, then the pinned test model already cached and verified (no socket),
+    then that model fetched, then — only when the cache was empty and the fetch was refused or
+    failed — the best local file whatever its size, flagged. Measuring something with the shortfall
+    named beats measuring nothing; a box with neither is a miss, reported NO SAMPLE and exit 2,
+    never a pass.
+
+    `fetch` and `cache` pass through to the test-model steps: they are how the ladder and the digest
+    check are exercised by a test with no socket and no real download.
     """
     if SAMPLE and os.path.exists(SAMPLE):
         try:
             s = os.path.getsize(SAMPLE)
         except OSError:
             return ()
-        return SAMPLE, s, s >= MIN_SAMPLE
+        return SAMPLE, s, MIN_SAMPLE <= s < MAX_SAMPLE, "pinned by LLAMP_GGUF_SAMPLE"
     env_roots = [r for r in os.environ.get("LLAMP_GGUF_ROOTS", "").split(":") if r]
     roots = env_roots if env_roots else ["/mnt/nvme/models", os.path.expanduser("~/models")]
     smallest = floored = None
@@ -117,8 +250,26 @@ def find_sample() -> tuple:
                         smallest = (p, s)
                     if s >= MIN_SAMPLE and (floored is None or s < floored[1]):
                         floored = (p, s)
-    pick = floored or smallest
-    return (pick[0], pick[1], floored is not None) if pick else ()
+    if floored is not None and floored[1] < MAX_SAMPLE:
+        return floored[0], floored[1], True, "searched the local roots"
+
+    # Nothing local fits the window. The live claims are about a WEIGHT file, so the named model
+    # comes next - cache first (no socket), then a verified download - and only if neither is
+    # available does a small or giant local file get used, with the shortfall in its own line.
+    if smallest is None:
+        why = "no .gguf in the roots"
+    elif floored is not None:
+        why = f"every .gguf in the roots is at least {floored[1]:,} B, over the " \
+              f"{MAX_SAMPLE // 1073741824} GiB ceiling"
+    else:
+        why = f"the largest .gguf in the roots is {smallest[1]:,} B, under the " \
+              f"{MIN_SAMPLE // 1048576} MiB floor"
+    got = test_model(None, fetch, cache)
+    if got:
+        return got[0], got[1], True, f"{got[2]} ({why})"
+    if smallest is not None:
+        return smallest[0], smallest[1], False, "local, outside the size window"
+    return ()
 
 
 def run(args: list) -> subprocess.CompletedProcess:
@@ -515,6 +666,126 @@ def synth_gguf_probe(tmp: str) -> tuple:
     return fails, notes
 
 
+def model_named(path: str):
+    """The TEST_MODELS entry whose filename this is, or None. When the ladder supplied a pinned
+    model, the numbers that model was measured with apply to it and are asserted below."""
+    base = os.path.basename(path)
+    for m in TEST_MODELS:
+        if m["name"] == base:
+            return m
+    return None
+
+
+def pinned_numbers(m: dict) -> dict:
+    """The report's keys mapped to the numbers this TEST_MODELS entry was measured with on
+    2026-12-04. `size` is what the report calls the file and TEST_MODELS calls `bytes`."""
+    return dict(size=m["bytes"], n_tensors=m["tensors"], n_kv=m["n_kv"], kv_cost=m["kv_cost"],
+                ti_bytes=m["ti_bytes"], data_start=m["data_start"], data_region=m["data_region"])
+
+
+def dtypes_line(text: str) -> str:
+    for ln in text.splitlines():
+        m = re.match(r"^\s*dtypes\s+(.*)$", ln)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def bytes_read_line(text: str):
+    """(fetched, total) from the report's `bytes read 1,114,112 of 19,077,344` line, or None."""
+    m = re.search(r"bytes read\s+([\d,]+) of ([\d,]+)", text)
+    if not m:
+        return None
+    return int(m.group(1).replace(",", "")), int(m.group(2).replace(",", ""))
+
+
+def remote_claims() -> tuple:
+    """Returns (fails, notes). The same weight file measured twice: once from a cached copy and once
+    over HTTP byte ranges. Called only when LLAMP_GGUF_LIVE_TEST=1, since these are the claims that
+    dial out for INFORMATION rather than for a sample.
+
+    The claims, each pinned to a number measured 2026-12-04:
+      1. a remote account equals the local one, tensor for tensor and byte for byte;
+      2. it gets there from ~1 MiB of a 19-27 MB file, because the GGUF's whole layout is one
+         contiguous prefix and the payload stays on the server;
+      3. the hub's published whole-file sha256 is the pinned digest, so a local file and a remote
+         one can be proved identical with nothing downloaded;
+      4. two files that are NOT the same say so, and the payload line prints NOT MEASURED instead of
+         guessing False from bytes that were never transferred.
+    """
+    fails, notes, paths = [], [], {}
+    for m in TEST_MODELS:
+        got = test_model(m)
+        if not got:
+            fails.append(f"the remote claims need a local {m['name']} to compare against and could "
+                         "not obtain one")
+            continue
+        paths[m["name"]] = got[0]
+        r = run([m["url"]])
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode != 0:
+            fails.append(f"remote {m['name']}: account rc={r.returncode}: {out[:200]}")
+            continue
+        n = numbers(out)
+        for key, want in pinned_numbers(m).items():
+            if n.get(key) != want:
+                fails.append(f"remote {m['name']}: {key} = {n.get(key)} != the pinned {want}. The "
+                             "local read of the same file still gets the pinned number, so it is the "
+                             "range reads or the hub's copy that changed")
+        got_dts = dtypes_line(out)
+        if got_dts != m["dtypes"]:
+            fails.append(f"remote {m['name']}: dtypes {got_dts!r} != the pinned {m['dtypes']!r}")
+        if m["sha256"] not in out:
+            fails.append(f"remote {m['name']}: the hub's published sha256 is not the pinned "
+                         f"{m['sha256']} — the file behind that URL is not the file measured "
+                         "2026-12-04")
+        br = bytes_read_line(out)
+        if br is None:
+            fails.append(f"remote {m['name']}: no `bytes read N of M` line, so the report does not "
+                         "say how much it transferred")
+        else:
+            fetched, total = br
+            if total != m["bytes"]:
+                fails.append(f"remote {m['name']}: the hub states {total:,} B, pinned {m['bytes']:,} B")
+            if fetched >= total:
+                fails.append(f"remote {m['name']}: read {fetched:,} of {total:,} B, i.e. the whole "
+                             "file. Byte-range reading exists to avoid that")
+            if fetched > 2 << 20:
+                fails.append(f"remote {m['name']}: read {fetched:,} B of {total:,} B. The prefix that "
+                             "holds a GGUF's layout is small; this read did not stay small")
+            notes.append(f"remote {m['name']}: accounted from {fetched:,} B of {total:,} B "
+                         f"({100 * fetched // total}% pulled by byte range), and every number matches "
+                         "the local file")
+
+    q4, q8 = TEST_MODELS[0], TEST_MODELS[1]
+    if q4["name"] not in paths:
+        return fails, notes
+
+    out = run(["--compare", paths[q4["name"]], q4["url"]]).stdout
+    for want in ("tensor-info identical (names+dims+dtype+offsets): True",
+                 "tensor payload identical: NOT MEASURED",
+                 "whole-file sha256 identical: True",
+                 "equal whole-file digests"):
+        if want not in out:
+            fails.append(f"local-vs-remote compare of the SAME file did not print {want!r}: "
+                         f"{out[:400]}")
+    notes.append("--compare local q4_0 vs the same file by URL: proved byte-identical from the "
+                 "hub's published whole-file sha256 with nothing downloaded, and the payload line "
+                 "printed NOT MEASURED rather than guessing")
+
+    out = run(["--compare", paths[q4["name"]], q8["url"]]).stdout
+    for want in ("tensor-info identical (names+dims+dtype+offsets): False",
+                 "tensor payload identical: NOT MEASURED",
+                 "whole-file sha256 identical: False",
+                 "size difference: +7593984 B"):
+        if want not in out:
+            fails.append(f"local q4_0 vs remote q8_0 did not print {want!r}: {out[:400]}")
+    notes.append("--compare local q4_0 vs remote q8_0: same 57 tensor names, +7,593,984 B, and the "
+                 "payload verdict NOT MEASURED because those 25,944,192 B were deliberately left on "
+                 "the server")
+    return fails, notes
+
+
 def main() -> int:
     fails = []
     if shutil.which(TOOL) is None and not os.path.isabs(TOOL):
@@ -545,13 +816,14 @@ def main() -> int:
     found = find_sample()
     if not found:
         print("NO SAMPLE: no .gguf found to probe \u2013 the GGUF half is skipped, NOT passed. "
-              "Set LLAMP_GGUF_SAMPLE=<path> or fix the search roots. "
-              "(The safetensors half did pass.)")
+              "Set LLAMP_GGUF_SAMPLE=<path> or LLAMP_GGUF_ROOTS=…, or let the probe fetch its "
+              "named test model (LLAMP_GGUF_FETCH=0 forbids that). (The safetensors half did pass.)")
         return 2
-    sample, sample_size, floored = found
-    print(f"sample: {sample}  ({sample_size:,} B"
-          + ("" if floored else f", under the {MIN_SAMPLE // 1048576} MiB floor: the roots hold "
-                               "no weight-sized GGUF, so the smallest was used") + ")")
+    sample, sample_size, in_window, whence = found
+    print(f"sample: {sample}  ({sample_size:,} B, {whence}"
+          + ("" if in_window else f" \u2013 outside the {MIN_SAMPLE // 1048576} MiB .. "
+                                  f"{MAX_SAMPLE // 1073741824} GiB window, and the named test "
+                                  "model could not be fetched") + ")")
 
     r = run([sample])
     if r.returncode != 0:
@@ -596,19 +868,72 @@ def main() -> int:
                              + ", ".join(sorted(bad)))
             summary = set()
             for ln in r.stdout.splitlines():
-                m = re.match(r"^\s*dtypes\s+(.*)$", ln)
-                if m:
-                    summary = set(m.group(1).split())
+                m2 = re.match(r"^\s*dtypes\s+(.*)$", ln)
+                if m2:
+                    # the summary is a comma-separated list ("F32, Q4_0, Q8_0"); the per-tensor
+                    # labels are bare names. Comparing them without stripping the separators failed
+                    # on the first multi-dtype sample the probe ever measured (2026-12-04).
+                    summary = {tok.strip(",") for tok in m2.group(1).split() if tok.strip(",")}
                     break
             if summary and summary != labels:
                 fails.append(f"the dtypes summary {sorted(summary)} disagrees with the per-tensor "
                              f"labels {sorted(labels)}")
 
-    r3 = run(["--compare", sample, sample])
+    # 3b. --compare on two real files when the pinned pair is cached. A self-compare only proves the
+    #     tool calls identical files identical; the pair proves it separates two real files by the
+    #     exact amount they differ.
+    m0, m1 = cached_test_model(TEST_MODELS[0]), cached_test_model(TEST_MODELS[1])
+    pair = bool(m0 and m1)
+    a, b = (m0[0], m1[0]) if pair else (sample, sample)
+    print(f"compare: {os.path.basename(a)} vs {os.path.basename(b)} "
+          + ("(the pinned pair, both cached and sha256-verified)" if pair else "(self-compared)"))
+    r3 = run(["--compare", a, b])
     if r3.returncode != 0:
         fails.append(f"--compare rc={r3.returncode}: {r3.stderr.strip()[:160]}")
+    elif pair:
+        # measured 2026-12-04 on the pinned pair: the same 288-wide llama at q4_0 and q8_0. Same 57
+        # tensor names, same 723,777 B of KV, same 3334 B of tensor-info, so everything the tool
+        # separates is dtype and payload: 26,671,328 - 19,077,344 = +7,593,984 B.
+        for want in ("tensor-info identical (names+dims+dtype+offsets): False",
+                     "tensor payload identical: False", "size difference: +7593984 B",
+                     "shape/dtype differs:"):
+            if want not in r3.stdout:
+                fails.append(f"--compare {TEST_MODELS[0]['name']} vs {TEST_MODELS[1]['name']} did "
+                             f"not report {want!r}: {r3.stdout[:400]}")
     elif "tensor payload identical: True" not in r3.stdout:
         fails.append("--compare A A did not report an identical payload")
+
+    # 4. when the sample IS one of the pinned test models, its measured numbers are pinned here too.
+    #    A hub edit that changed the tensor count, the dtype set or the payload size is a DIFFERENT
+    #    file, and the honest response is a FAIL that says which number moved.
+    m = model_named(sample)
+    if m:
+        for key, want in pinned_numbers(m).items():
+            if key == "size":
+                continue                      # the sample-size cross-check above already covers it
+            if nums.get(key) != want:
+                fails.append(f"{m['name']}: {key} = {nums.get(key)} != the pinned {want}")
+        got = dtypes_line(r.stdout)
+        if got != m["dtypes"]:
+            fails.append(f"{m['name']}: dtypes {got!r} != the pinned {m['dtypes']!r}")
+        if f"kind          {m['kind']}" not in r.stdout:
+            fails.append(f"{m['name']}: no `kind {m['kind']}` line, so general.architecture is "
+                         "missing or changed and a different llama.cpp loader would read this file")
+
+    # 5. the remote claims, opt-in: the same weight file read over HTTP byte ranges, and a local
+    #    file proved identical to a remote one without transferring either payload. Opt-in because
+    #    these are the only claims here that dial out for information rather than for a sample, and
+    #    no unit test in this lane opens a socket either.
+    if os.environ.get("LLAMP_GGUF_LIVE_TEST") == "1":
+        rf, rn = remote_claims()
+        fails += rf
+        for line in rn:
+            print(line)
+    else:
+        print("remote claims NOT MEASURED \u2014 opt in with LLAMP_GGUF_LIVE_TEST=1. The sample ladder "
+              "may download a test model to have something to measure; reading a weight file by byte "
+              "range and comparing it against a local copy is a separate claim, and it is not made "
+              "silently.")
 
     if fails:
         print("STALE: gguf-sections GGUF probe failed:")

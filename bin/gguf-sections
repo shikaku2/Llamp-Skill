@@ -7,10 +7,10 @@ public repo (github.com/shikaku2/Llamp-Skill), so its bug fixes have history.
 ~/.local/bin/gguf-sections is a symlink into it, which is why the command is still on
 PATH; one copy of the file, edited in the lane.
 
-  gguf-sections FILE|DIR [FILE|DIR …]      per-file section account, every byte accounted
+  gguf-sections FILE|DIR|URL [FILE|DIR|URL …]  per-file section account, every byte accounted
   gguf-sections --compare A B              same weights? same metadata? where the byte
                                            difference actually is
-  gguf-sections --keys FILE|DIR [SUBSTR …] metadata values: GGUF KV keys; for a checkpoint
+  gguf-sections --keys FILE|DIR|URL [SUBSTR …] metadata values: GGUF KV keys; for a checkpoint
                                            dir every JSON file's dims and the header's
                                            __metadata__, no weights loaded. A dict or list past
                                            FLAT_TABLE (256) entries is answered by its COUNT
@@ -20,19 +20,32 @@ PATH; one copy of the file, edited in the lane.
                                            the fact a reader or a script wants, the 151,643
                                            tokens themselves would bury hidden_size in --keys
                                            and turn --json into 15 MB of them
-  gguf-sections --tensors FILE|DIR [SUBSTR …]  per-tensor table: dims, dtype, offset, size,
+  gguf-sections --tensors FILE|DIR|URL [SUBSTR …]  per-tensor table: dims, dtype, offset, size,
                                            span, and @file (the absolute byte a patch writes
                                            at: data_start + offset)
   gguf-sections --same-tensors A B [SUBSTR …]  which tensors are byte-identical between two
                                            files whose layouts DIFFER — two quants of one
                                            model, a re-export, a before/after an in-place edit
-  gguf-sections --groups FILE|DIR [SUBSTR …]  tensors rolled up by tower/component: which
+  gguf-sections --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
   gguf-sections --sha FILE|DIR [FILE|DIR …] sha256 over exactly the tensor payload region
-  gguf-sections --json FILE|DIR [--with-tensors]   machine-readable dump (for scripts);
+                                          (a URL answers with the hub's WHOLE-FILE digest instead
+                                          and says so: the payload was never fetched)
+  gguf-sections --json FILE|DIR|URL [--with-tensors]   machine-readable dump (for scripts);
                                            --with-tensors forces the per-tensor table even
                                            past the 1000-tensor default cut-off
+  a URL wherever a FILE fits       a weight file on a server, read by HTTP byte ranges: the GGUF
+                                           KV + tensor-info prefix (or a safetensors header) and
+                                           nothing else — a GGUF keeps its whole anatomy in one
+                                           contiguous prefix, so a 19 MB file is accounted from
+                                           ~730 KB and a 120 GB one from a couple of MB. Works in
+                                           the report, --keys, --tensors, --groups, --json and
+                                           --compare. Hugging Face publishes a whole-file sha256
+                                           on a HEAD, so --compare can prove a local file and a
+                                           remote one byte-identical without transferring either
+                                           payload; where a payload was deliberately not fetched
+                                           the line prints NOT MEASURED instead of guessing False
 
 No dependencies: GGUF v2/v3 and safetensors are both flat formats and hand-parsing either
 one is ~150 lines. Format is detected from the file, not the extension.
@@ -110,6 +123,7 @@ The safetensors layout, as read here
   name is reported as unknown rather than counted as 0 bytes.
 """
 
+import contextlib
 import glob
 import hashlib
 import json
@@ -117,6 +131,8 @@ import os
 import re
 import struct
 import sys
+import urllib.error
+import urllib.request
 
 # Fallback snapshot of enum ggml_type (llama.cpp ggml/include/ggml.h, read 2026-11-29,
 # GGML_TYPE_COUNT = 44). Used only when ggml.h cannot be found.
@@ -337,16 +353,22 @@ def read_st_header(path):
     return n, hdr
 
 
-def parse_safetensors(path):
+def parse_safetensors(path, header_len=None, header=None, size=None):
     """One safetensors shard, accounted: header + data region, with the format's contiguity
-    rule checked instead of assumed (that rule is exactly what a half-finished download breaks)."""
-    header_len, hdr = read_st_header(path)
-    size = os.path.getsize(path)
+    rule checked instead of assumed (that rule is exactly what a half-finished download breaks).
+
+    `header`/`header_len`/`size` can be supplied by a remote read, which already has the header
+    JSON and the hub's byte count and has no file to open. The checks are then the same ones: a
+    header fetched from a server is just as capable of promising tensors past the end of the file.
+    """
+    if header is None:
+        header_len, header = read_st_header(path)
+    size = size if size is not None else os.path.getsize(path)
     data_start = 8 + header_len
     data_region = size - data_start
 
     tensors, order, warns = {}, [], []
-    for name, meta in hdr.items():
+    for name, meta in header.items():
         if name == "__metadata__":
             continue
         if not isinstance(meta, dict) or "data_offsets" not in meta:
@@ -392,7 +414,7 @@ def parse_safetensors(path):
         info[name] = dict(dims=shape, dtype=dtype, dtype_name=dtype, n_elems=ne,
                           offset=frm, end=to, size=implied, span=room)
 
-    meta = hdr.get("__metadata__") or {}
+    meta = header.get("__metadata__") or {}
     return dict(path=path, size=size, format="safetensors", n_tensors=len(tensors),
                 params=sum(i["n_elems"] for i in info.values()),
                 header_len=header_len, kv_cost=header_len, ti_bytes=0,
@@ -406,7 +428,7 @@ def parse_safetensors(path):
                 dtypes=sorted(dtypes),
                 kv_values={f"__metadata__.{k}": v for k, v in meta.items()},
                 index=None, dir=None,
-                shards=[dict(name=os.path.basename(path), path=path, size=size,
+                shards=[dict(name=display_name(path), path=path, size=size,
                              header_len=header_len, data_start=data_start,
                              data_region=data_region, n_tensors=len(tensors),
                              flat_sum=flat_sum)])
@@ -535,8 +557,234 @@ def flatten_json(obj, prefix=""):
     return out
 
 
+def display_name(x):
+    """Last path segment, for a shard row: a URL's tail is its filename, a path's tail is its name."""
+    return x.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+
+
+# ---------------------------------------------------------------------------------- remote reads
+# A URL is accepted wherever a FILE is. Worth the code because of where a GGUF keeps its anatomy:
+# the KV section and the tensor-info records are one contiguous prefix, so byte-range GETs read the
+# layout of a weight file you do not have and never transfer its gigabytes. Both request shapes
+# were measured 2026-12-04 against huggingface.co/ggml-org/tiny-llamas:
+#   HEAD, redirects deliberately NOT followed: the 302/307 itself carries `x-linked-size` (the
+#     whole file's byte count) and `x-linked-etag`. That etag is a 64-hex sha256 for the GGUFs
+#     there — it equals the sha256 of a full download, verified against one — and a 40-hex git
+#     blob sha1 for the repo's 29-byte README. So the digest is trusted only in the 64-hex form,
+#     and it is always attributed to the hub rather than presented as something this tool measured.
+#   GET with a `Range:` header, redirects followed: 206 + `Content-Range: bytes a-b/TOTAL`. The
+#     CDN's 206 does not repeat x-linked-etag, which is why size and digest come from the HEAD and
+#     content comes from the ranges. An out-of-range ask answers 416.
+# urllib only, no dependency; http_head and http_range are the only two places a socket opens,
+# which is also what lets a test drive a remote parse through an injected fake and never dial out.
+
+REMOTE_HEADER_CAP = 16 << 20        # GGUF_SECTIONS_MAX_REMOTE_BYTES raises it. A prefix bigger
+                                    # than this gets a refusal that names the size, not a surprise.
+REMOTE_WINDOW = 1 << 16             # first window; doubled until the account closes
+
+
+class WindowExhausted(Exception):
+    """A sequential read ran off the end of the fetched window. It is the signal to fetch more, and
+    the reason a short read can never parse into a plausible-but-wrong answer: a truncated prefix
+    raises here instead of feeding struct.unpack a missing tail it would read as zero."""
+
+
+class StrictReader:
+    """read(n) that demands n bytes, so a partial window is an error and never a silent 0."""
+
+    def __init__(self, buf):
+        self.buf, self.pos = buf, 0
+
+    def read(self, n):
+        if self.pos + n > len(self.buf):
+            raise WindowExhausted(self.pos)
+        out = self.buf[self.pos:self.pos + n]
+        self.pos += n
+        return out
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None            # the headers we want are on the redirect response itself
+
+
+def stated_size(url, hd):
+    """The whole file's byte count, as the server states it. `x-linked-size` is what Hugging Face
+    puts on the redirect response (measured 2026-12-04: 19,077,344 for a file whose ranged GET
+    answers `Content-Range: bytes 24-55/19077344`); plain `content-length` covers a server that
+    states it on the final response instead. A size is not optional here: the section account ends
+    with `data_start + data_region == size`, and a reader that fetched 1 MiB of a file cannot stat
+    the rest of it."""
+    raw = hd.get("x-linked-size") or hd.get("content-length")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"{url}: no usable file size (x-linked-size={hd.get('x-linked-size')!r})")
+
+
+def published_digest(hd):
+    """(sha256_or_None, how_the_digest_is_known) from a HEAD's headers, keys already lower-cased.
+
+    The 64-hex rule is the whole point of this function. Measured 2026-12-04 on
+    huggingface.co/ggml-org/tiny-llamas: `x-linked-etag` is a 64-hex sha256 for the GGUFs there —
+    it equals the sha256 of a full download, verified against one — and a 40-hex git blob sha1 for
+    the repo's 29-byte README. A git blob hash is not a file digest (it hashes the blob header too),
+    so trusting it would let the tool report a number that looks like a sha256 and is not one.
+    Refusing it, and saying why, is the cheaper mistake.
+    """
+    etag = (hd.get("x-linked-etag") or "").strip().strip('"')
+    if re.fullmatch(r"[0-9a-f]{64}", etag):
+        return etag, "x-linked-etag: the sha256 the hub publishes for the whole file"
+    return None, (f"x-linked-etag {etag!r} is not a 64-hex sha256, so it is not used"
+                  if etag else "the hub published no x-linked-etag")
+
+
+def http_head(url):
+    """(total_bytes, published_sha256_or_None, how_the_digest_is_known) from one HEAD request."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        resp = opener.open(urllib.request.Request(url, method="HEAD"), timeout=30)
+        code, headers = resp.status, resp.headers
+    except urllib.error.HTTPError as exc:            # 302/307 is the NORMAL answer, headers on it
+        if exc.code not in (301, 302, 303, 307, 308):
+            raise SystemExit(f"{url}: HEAD answered HTTP {exc.code} {exc.reason}")
+        code, headers = exc.code, exc.headers
+    except (urllib.error.URLError, OSError) as exc:  # offline, DNS, proxy, captive portal
+        raise SystemExit(f"{url}: cannot reach it: {exc}")
+    hd = {k.lower(): v for k, v in headers.items()}
+    size = stated_size(url, hd)
+    sha, how = published_digest(hd)
+    return size, sha, how
+
+
+def checked_range(url, start, end, body):
+    """Refuse a partial answer. A prefix that stops short parses into a plausible-looking wrong
+    account — the tensors keep coming until the bytes run out — so the length is checked before
+    anything reads the body. Separate from http_range so the rule is testable without a socket."""
+    want = end - start + 1
+    if len(body) != want:
+        raise SystemExit(f"{url}: asked for {want} bytes at {start}, got {len(body)}. Refusing to "
+                         f"parse a partial answer.")
+    return body
+
+
+def http_range(url, start, end):
+    """bytes [start, end] inclusive, following the hub's redirect. 206 is the expected answer, and
+    a short one is an error: a partial answer parsed anyway is how a remote file lies."""
+    req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            body = r.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416:
+            raise SystemExit(f"{url}: asked for bytes {start}-{end} of a smaller file "
+                             f"({exc.headers.get('content-range')})")
+        raise SystemExit(f"{url}: range GET answered HTTP {exc.code} {exc.reason}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise SystemExit(f"{url}: cannot reach it: {exc}")
+    return checked_range(url, start, end, body)
+
+
+def is_url(x):
+    return x.startswith("http://") or x.startswith("https://")
+
+
+def remote_cap(cap=None):
+    return cap or int(os.environ.get("GGUF_SECTIONS_MAX_REMOTE_BYTES", REMOTE_HEADER_CAP))
+
+
+def parse_remote(url, head=http_head, rng=http_range, cap=None):
+    """A weight file read over HTTP: enough bytes to close the section account, and no more.
+
+    `head` and `rng` are parameters for the same reason the probe's sample finder takes a fetcher:
+    a test can drive the whole remote path — window growth, cap refusal, published-digest handling
+    — with a fake that serves fixture bytes, so no unit test in this lane dials out.
+    """
+    total, published, pub_how = head(url)
+    cap = remote_cap(cap)
+    fetched = 0
+    if total < 8:
+        raise SystemExit(f"{url}: {total} bytes is too small to be a weight file")
+
+    # One window request, whatever the format turns out to be: the first REMOTE_WINDOW bytes carry
+    # the magic, so deciding the format costs no extra round-trip, and a file that fits inside one
+    # window is read by exactly one request.
+    window = min(total, REMOTE_WINDOW, cap)
+    buf = bytearray(rng(url, 0, window - 1))
+    fetched = len(buf)
+    if buf[:4] == b"GGUF":
+        if total < 24:
+            raise SystemExit(f"{url}: {total} bytes is too small to hold a GGUF header")
+        while True:
+            try:
+                d = parse_gguf(url, StrictReader(buf), size=total)
+                break
+            except WindowExhausted as exc:
+                ran_out = exc.args[0]
+                if window >= total:
+                    n_tensors, n_kv = struct.unpack("<QQ", bytes(buf[8:24]))
+                    raise SystemExit(f"{url}: read all {total:,} B and the header still does not "
+                                     f"fit it — it declares {n_tensors} tensors and {n_kv} KV "
+                                     f"entries, and a read ran out at byte {ran_out:,}. Truncated "
+                                     f"GGUF, which is exactly what a partial download looks like.")
+                if window >= cap:
+                    raise SystemExit(
+                        f"{url}: its KV + tensor-info prefix needs more than {window:,} B "
+                        f"(a read ran out at byte {ran_out:,}), and {cap:,} B is the cap. Raise "
+                        f"GGUF_SECTIONS_MAX_REMOTE_BYTES if you want that much tokenizer "
+                        f"metadata, or download the file.")
+                window = min(total, cap, max(window * 2, window + (1 << 20)))
+                buf += rng(url, len(buf), window - 1)
+        d = gguf_finalize(d)
+        fetched = len(buf)
+    else:
+        # No GGUF magic: a safetensors file's first 8 bytes are its header length, which is the
+        # same bytes the magic check just read, so the length is already in the window buffer.
+        n = struct.unpack("<Q", bytes(buf[0:8]))[0]
+        if n < 2 or n > total:
+            raise SystemExit(f"{url}: no GGUF magic, and its first 8 bytes read as a header of "
+                             f"{n:,} B — bigger than the whole {total:,} B file, or simply not a "
+                             f"length. Not a safetensors file")
+        if n > cap:
+            raise SystemExit(f"{url}: its safetensors header is {n:,} B, over the {cap:,} B cap. "
+                             f"Raise GGUF_SECTIONS_MAX_REMOTE_BYTES, or download the file")
+        # The declared length is believed only after it is known to be a size this file could hold:
+        # a text file's first 8 bytes unpack as a 10^18 "header length", and asking a server for
+        # that range is a nonsense request rather than a refusal.
+        if 8 + n > len(buf):
+            buf += rng(url, len(buf), 8 + n - 1)
+            fetched = len(buf)
+        try:
+            hdr = json.loads(bytes(buf[8:8 + n]))
+        except json.JSONDecodeError:
+            raise SystemExit(f"{url}: no GGUF magic and the {n} bytes after an 8-byte length are "
+                             f"not JSON — not a weight file this tool reads")
+        if not isinstance(hdr, dict):
+            raise SystemExit(f"{url}: safetensors header is not an object")
+        d = parse_safetensors(url, header_len=n, header=hdr, size=total)
+        # The window already contains the header unless the growth above had to fetch the rest of
+        # it, so `len(buf)` is the transfer in both cases. Counting n a second time would report a
+        # read bigger than the one made.
+        fetched = len(buf)
+
+    # A GGUF declares no total length, so a remote read cannot hard-error on a short payload: the
+    # region is by definition `total - data_start`, and the only tensors whose room can be checked
+    # are the flat ones. Those warnings come out of parse_gguf with `size=total`, which is the hub's
+    # byte count, so a truncated download warns exactly where a truncated local file warns.
+    if d["data_start"] > total:
+        raise SystemExit(f"{url}: its tensor-info ends at byte {d['data_start']:,} but the hub "
+                         f"says the whole file is {total:,} B — the header promises more than the "
+                         f"bytes there. {fetched:,} B of it was read")
+    d["remote"] = dict(url=url, fetched=fetched, total=total, window_cap=cap,
+                       published_sha=published, published_how=pub_how)
+    return d
+
+
 def parse(path):
-    """Dispatch on the bytes, not the extension: GGUF, one safetensors, or a checkpoint dir."""
+    """Dispatch on the bytes, not the extension: GGUF, one safetensors, or a checkpoint dir.
+    An http(s):// address dispatches the same way, on bytes fetched by range."""
+    if is_url(path):
+        return parse_remote(path)
     if os.path.isdir(path):
         return parse_dir(path)
     try:
@@ -545,23 +793,47 @@ def parse(path):
     except OSError as exc:
         raise SystemExit(f"{path}: cannot read: {exc}")
     if magic == b"GGUF":
-        d = parse_gguf(path)
-        d["format"] = "gguf"
-        # The safetensors-side keys, filled with what a GGUF has instead: a GGUF declares no
-        # end for its data (the region IS the tensors' room) and has no index file.
-        for k, v in (("params", None), ("header_len", None), ("declared_end", None),
-                     ("trailing", None), ("gaps", None), ("index", None), ("dir", None)):
-            d.setdefault(k, v)
-        d.setdefault("shards", [dict(name=os.path.basename(path), path=path, size=d["size"],
-                                     header_len=None, data_start=d["data_start"],
-                                     data_region=d["data_region"], n_tensors=d["n_tensors"],
-                                     flat_sum=d["flat_sum"])])
-        return d
+        return gguf_finalize(parse_gguf(path))
     return parse_safetensors(path)
 
 
-def parse_gguf(path):
-    with open(path, "rb") as f:
+def gguf_finalize(d):
+    """The safetensors-side keys a GGUF answer still has to carry, filled with what a GGUF has
+    instead: no declared end (the region IS the tensors' room), no index file, one shard. Both
+    parse paths need it, which is why it is a function and not lines inside parse()."""
+    d["format"] = "gguf"
+    for k, v in (("params", None), ("header_len", None), ("declared_end", None),
+                 ("trailing", None), ("gaps", None), ("index", None), ("dir", None)):
+        d.setdefault(k, v)
+    d.setdefault("shards", [dict(name=display_name(d["path"]), path=d["path"], size=d["size"],
+                                 header_len=None, data_start=d["data_start"],
+                                 data_region=d["data_region"], n_tensors=d["n_tensors"],
+                                 flat_sum=d["flat_sum"])])
+    return d
+
+
+@contextlib.contextmanager
+def _reader(path, given):
+    """The bytes: a local file opened here, or the window a remote read already fetched. One parse
+    serves both, which is the point — a remote account is the same code over fewer bytes."""
+    if given is not None:
+        yield given
+        return
+    try:
+        fh = open(path, "rb")
+    except OSError as exc:
+        raise SystemExit(f"{path}: cannot read: {exc}")
+    try:
+        yield fh
+    finally:
+        fh.close()
+
+
+def parse_gguf(path, f=None, size=None):
+    """Account one GGUF. `path` is the display name; `f` is the readable object — a local open() by
+    default, a fetched prefix for a URL; `size` is the WHOLE file's byte count, which a reader that
+    never fetched the payload cannot stat, so the hub states it and the caller passes it in."""
+    with _reader(path, f) as f:
         if f.read(4) != b"GGUF":
             raise SystemExit(f"{path}: not a GGUF (no magic)")
         version = struct.unpack("<I", f.read(4))[0]
@@ -602,7 +874,8 @@ def parse_gguf(path):
             order.append((off, name))
         ti_end = pos
 
-    size = os.path.getsize(path)
+    if size is None:
+        size = os.path.getsize(path)
     align = alignment or 32                   # GGUF default when the key is absent
     pad_before = (-ti_end) % align
     data_start = ti_end + pad_before
@@ -668,6 +941,17 @@ def _region_sha(fpath, start, length):
     return h.hexdigest()
 
 
+def file_sha256(path):
+    """sha256 over the WHOLE file — a different quantity from --sha, which measures a payload
+    region. It exists for remote comparisons: the hub publishes this one, so a local file can be
+    proved identical to a remote one without transferring the remote side at all."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def payload_sha(path, d):
     """sha256 over exactly the tensor-data region(s). A checkpoint dir answers one digest
     per shard — hashing across a shard boundary would be a hash of nothing in particular."""
@@ -682,6 +966,16 @@ def digest(x):
     if isinstance(x, str):
         return x
     return hashlib.sha256("".join(x).encode()).hexdigest() + " (combined " + str(len(x)) + " shards)"
+
+
+def payload_note(d):
+    """One clause on what hashing this payload would cost: read it locally, or transfer bytes a
+    remote read deliberately left on the server."""
+    r = d.get("remote")
+    if r:
+        return f"NOT FETCHED, and this remote read deliberately did not: {r['fetched']:,} B of " \
+               f"{r['total']:,} B came off the server"
+    return f"gguf-sections --sha {d['path']} to hash"
 
 
 def report(d):
@@ -710,8 +1004,7 @@ def report(d):
         else:
             line("tensor bytes", f"{d['flat_sum']} known + {d['n_quantized']} tensor(s) with a "
                                  f"dtype name this reader does not size")
-        line("payload", f"{d['data_region']} B  ({human(d['data_region'])}, "
-                        f"gguf-sections --sha {d['path']} to hash)")
+        line("payload", f"{d['data_region']} B  ({human(d['data_region'])}, {payload_note(d)})")
         line("dtypes", ", ".join(d["dtypes"]))
         line("shards", len(d["shards"]) if d["dir"] else 1)
         if d["dir"]:
@@ -731,7 +1024,7 @@ def report(d):
         else:
             line("tensor bytes", f"{d['flat_sum']} known + {d['n_quantized']} quantized "
                                  f"tensor(s) whose block sizes this reader does not assume")
-        line("payload", f"{d['data_region']} B  (gguf-sections --sha {d['path']} to hash)")
+        line("payload", f"{d['data_region']} B  ({payload_note(d)})")
         line("dtypes", ", ".join(d["dtypes"]))
         if d.get("kind") == "control vector":
             line("kind of file", "llama.cpp control vector, not a weight file. "
@@ -747,6 +1040,15 @@ def report(d):
             line("note", "general.alignment absent, assumed 32")
         if DTYPE_SOURCE is None:
             line("note", "ggml.h not found, using the built-in ggml_type snapshot")
+    r = d.get("remote")
+    if r:
+        line("read from", r["url"])
+        line("bytes read", f"{r['fetched']:,} of {r['total']:,}  ({human(r['fetched'])} pulled by "
+                           f"byte range; the rest of the file stayed where it is)")
+        if r["published_sha"]:
+            line("hub sha256", f"{r['published_sha']}  ({r['published_how']})")
+        else:
+            line("hub sha256", f"none: {r['published_how']}")
     for w in d["warnings"][:8]:
         line("WARN", w)
     if len(d["warnings"]) > 8:
@@ -763,11 +1065,55 @@ def compare(pa, pb):
     print(f"  tensor-info identical (names+dims+dtype+offsets): {same_tensors}"
           f"   A {a['n_tensors']} / {a['ti_bytes']} B"
           f"   B {b['n_tensors']} / {b['ti_bytes']} B")
-    ha, hb = digest(payload_sha(pa, a)), digest(payload_sha(pb, b))
-    print(f"  tensor payload identical: {ha == hb}"
-          f"   A {a['data_region']} B sha256 {ha[:16]}…"
-          f"   B {b['data_region']} B sha256 {hb[:16]}…")
-    if not (same_tensors and ha == hb):
+    def payload_side(label, d, p):
+        """A payload digest, or why there is none. A remote read answered layout questions from the
+        prefix; inventing a payload verdict from bytes that were never fetched is the exact thing
+        this tool exists to refuse."""
+        if d.get("remote"):
+            return None, f"{label} is a remote read: its {d['data_region']:,} B payload was never " \
+                         f"transferred"
+        return digest(payload_sha(p, d)), None
+
+    ha, why_a = payload_side("A", a, pa)
+    hb, why_b = payload_side("B", b, pb)
+    if ha is None or hb is None:
+        missing = [w for w in (why_a, why_b) if w]
+        print(f"  tensor payload identical: NOT MEASURED  ({'; '.join(missing)})")
+    else:
+        print(f"  tensor payload identical: {ha == hb}"
+              f"   A {a['data_region']} B sha256 {ha[:16]}…"
+              f"   B {b['data_region']} B sha256 {hb[:16]}…")
+
+    # The one payload verdict a remote read CAN give, and why it is free: the hub publishes a
+    # whole-file sha256, so a local file and a remote one are proved identical (or not) from one
+    # HEAD and one local read. Whole-file equal implies payload equal; whole-file unequal says
+    # nothing about the payload, which is why the line above stays NOT MEASURED rather than False.
+    whole = []
+    if a.get("remote") or b.get("remote"):
+        for label, d, p in (("A", a, pa), ("B", b, pb)):
+            r = d.get("remote")
+            if r and r["published_sha"]:
+                whole.append((label, r["published_sha"], "published by the hub, nothing downloaded"))
+            elif r:
+                whole.append((label, None, r["published_how"]))
+            elif d.get("dir"):
+                whole.append((label, None, "a checkpoint dir: no single whole-file digest exists"))
+            else:
+                whole.append((label, file_sha256(p), "computed here by reading the whole local file"))
+    if len(whole) == 2 and all(h for _1, h, _2 in whole):
+        same = whole[0][1] == whole[1][1]
+        print(f"  whole-file sha256 identical: {same}"
+              f"   A {whole[0][1][:16]}… ({whole[0][2]})"
+              f"   B {whole[1][1][:16]}… ({whole[1][2]})")
+        if same and (ha is None or hb is None):
+            print("    equal whole-file digests: the two files are byte-identical, so their payload "
+                  "regions are too. That is the payload verdict, obtained without downloading one")
+    elif len(whole) == 2:
+        for label, h, why in whole:
+            if h is None:
+                print(f"  whole-file sha256: not comparable, {label} — {why}")
+
+    if ha is not None and hb is not None and not (same_tensors and ha == hb):
         print("  (whole-file answers are False the moment a layout differs. For two quants of "
               "one model, gguf-sections --same-tensors A B [SUBSTR] says which tensors still "
               "match byte for byte.)")
@@ -1054,9 +1400,10 @@ def groups(d, subs):
         print(f"    {g}.{tail:26} {parts}")
 
 
-USAGE = ("usage: gguf-sections FILE|DIR… | --compare A B | --same-tensors A B [SUBSTR…] | "
-         "--keys FILE|DIR [SUBSTR…] | --tensors FILE|DIR [SUBSTR…] | "
-         "--groups FILE|DIR [SUBSTR…] | --sha FILE|DIR… | --json FILE|DIR")
+USAGE = ("usage: gguf-sections FILE|DIR|URL… | --compare A B | --same-tensors A B [SUBSTR…] | "
+         "--keys FILE|DIR|URL [SUBSTR…] | --tensors FILE|DIR|URL [SUBSTR…] | "
+         "--groups FILE|DIR|URL [SUBSTR…] | --sha FILE|DIR… (a URL gives the hub's whole-file "
+         "digest, not a payload hash) | --json FILE|DIR|URL")
 
 
 def main():
@@ -1073,6 +1420,11 @@ def main():
     elif mode == "--same-tensors":
         if len(args) < 2:
             raise SystemExit("usage: gguf-sections --same-tensors FILE_A FILE_B [SUBSTR …]")
+        if any(is_url(x) for x in args[:2]):
+            raise SystemExit("--same-tensors streams both payloads to compare them byte for byte, "
+                             "and a URL has no local payload to stream. --compare A B answers the "
+                             "layout questions for a remote file, and equal whole-file digests "
+                             "prove identity; for a byte-level diff, download the remote side first")
         shared_tensors(args[0], args[1], args[2:])
     elif mode in ("--keys", "--tensors", "--groups"):
         if not args:
@@ -1113,6 +1465,21 @@ def main():
             raise SystemExit("usage: gguf-sections --sha FILE|DIR…")
         for p in args:
             d = parse(p)
+            if d.get("remote"):
+                # --sha means "hash the tensor payload region". A remote read did not fetch the
+                # payload, so the honest answer is the digest the hub publishes for the WHOLE file
+                # — a different quantity, and labelled as one, because a script that silently
+                # compares the two would be comparing a payload against a file.
+                r = d["remote"]
+                if r["published_sha"]:
+                    print(f"{r['published_sha']}  WHOLE FILE {r['total']:,} B, published by the "
+                          f"hub  {p}")
+                    print(f"   (not a payload-region hash: this read fetched {r['fetched']:,} B of "
+                          f"{r['total']:,} B. gguf-sections --sha measures {d['data_region']:,} B "
+                          f"of payload, which needs those bytes: download the file)")
+                else:
+                    print(f"no digest for {p}: {r['published_how']}")
+                continue
             hs = payload_sha(p, d)
             if isinstance(hs, list):
                 for s, h in zip(d["shards"], hs):

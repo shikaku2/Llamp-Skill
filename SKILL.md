@@ -33,7 +33,7 @@ One `### name` section, one field per line. Keep the field names exactly:
 
 ```markdown
 ### gguf-sections
-- what: byte accountant for weight files, GGUF and safetensors — section account, KV/config metadata, tensor dims+dtype+offsets, payload sha256
+- what: byte accountant for weight files, GGUF and safetensors — section account, KV/config metadata, tensor dims+dtype+offsets, payload sha256; a URL works wherever a FILE does (read by byte ranges, never downloaded)
 - when: any GGUF or safetensors/HF checkpoint size or completeness question; before hand-writing ANY weight-file header parser
 - bin: bin/gguf-sections
 - env: none (stdlib only)
@@ -64,11 +64,16 @@ One `### name` section, one field per line. Keep the field names exactly:
    shown as `NO SAMPLE` — no sample file or no privilege, a fact about the machine and not about the bin:
    go get the sample (`LLAMP_GGUF_SAMPLE=<path>`, `LLAMP_GGUF_ROOTS=…`) instead of demoting a working tool.
    A probe that SEARCHES for its sample owns one more failure mode: the file it picks can change
-   underneath it, and then a claim about the sample fails while the bin is fine. Name the size rule,
-   give it a floor, and print what was measured — `selftests/gguf-sections.py` takes the smallest
-   .gguf at least 10 MiB (big enough to be weights: a 328 KB control vector became the smallest file
-   in its root and it was the CLAIM that failed), prints path plus byte size, and
-   `tests/test_gguf_probe_sample.py` guards the chooser.
+   underneath it, and then a claim about the sample fails while the bin is fine. Name the size rule, give it a
+   WINDOW rather than only a floor, and print what was measured — `selftests/gguf-sections.py` wants a .gguf
+   between 10 MiB and 10 GiB (big enough to be weights, small enough to `--compare`: a 328 KB control vector
+   became the smallest file in its root and it was the CLAIM that failed; a 90 GB checkpoint is the mirror
+   failure), and when nothing local fits it falls to a pinned test model instead of to whatever is there.
+   Its ladder is: an in-window local file → the pinned model already cached and re-hashed → the pinned model
+   fetched → only on an empty cache plus a failed fetch, the best local file whatever its size, flagged → NO
+   SAMPLE. A downloaded sample is only trustworthy if it is HASH-VERIFIED on every use, and a test that wants
+   the download path exercised injects a fetcher and a cache dir rather than dialing out.
+   `tests/test_gguf_probe_sample.py` guards the ladder.
    An entry with no probe has a tier that is a claim, not a measurement. (This contract is *not* restated
    in the approve-time section below — read it once here.)
 4. **A probe may BE the unit suite.** When the program is Python, `selftests/<name>.py` can run
@@ -77,6 +82,13 @@ One `### name` section, one field per line. Keep the field names exactly:
    cannot disagree about what "this llamp works" means. Test the lane against ITSELF too —
    `tests/test_lane_hygiene.py` asserts no personal paths in public files, every entry's `bin`
    and `selftest` resolve, and a task sentence still routes to the right entry.
+ 4b. **A program that reaches the network takes its requests as ARGUMENTS.** `parse_remote(url, head=…,
+   rng=…)` in a bin and `find_sample(fetch=…, cache=…)` in a probe: the real request shapes are measured
+   once by hand and written into the entry's notes, and the tests then serve fixture bytes through that same
+   code path — window growth, cap refusal, a published digest that is not a digest, a payload whose hash does
+   not match. The live half of a probe is opt-in (`LLAMP_GGUF_LIVE_TEST=1`), and anything a run did not
+   measure prints `NOT MEASURED` instead of a default verdict. A suite that needs a socket fails on a train;
+   a suite that fakes one without injecting it tests nothing.
 5. **Portability first: stdlib-only, no runtime.** An llamp is markdown plus an existing program. If
    a program needs an environment, its launcher names the interpreter by absolute path
    (`venvs/<name>/bin/python`), the **lock** travels and the venv never does — see `venvs/README.md`.
