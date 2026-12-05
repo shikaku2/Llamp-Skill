@@ -2,14 +2,16 @@
 
 An **llamp** is one entry below: a short `what`/`when` description plus the path of a program
 that already exists and works. Read this index before writing a new script that does the same job.
-The index is the shareable part (plain markdown); the programs live in `bin/`, the unit tests in
+The index is the shareable part (plain markdown); the programs live in `bin/` (and `bench/`, for the
+harnesses that measure the lane), the unit tests in
 `tests/` (run them with `unittest-parallel -s . -t . -p 'test_*.py'`, an entry below), environments
 in `venvs/` — a venv is never copied or committed, its lock file is.
 
 This lane needs no runtime: the index is markdown and the entries point at programs that already
 exist. Repo: https://github.com/shikaku2/Llamp-Skill (this file, `SKILL.md`, and the optional CLI).
 Paths in entries are one machine's install paths — on another, index yours. An IN-LANE
-entry (`bin: bin/<name>`) needs nothing: it resolves inside a clone of this repo.
+entry (`bin: bin/<name>`, or `bin: bench/<name>` for the harnesses) needs nothing: it resolves inside
+a clone of this repo.
 
 The CLI below is optional bookkeeping; hand-editing this file is a valid workflow. What makes it
 safe is not the CLI but the probes: an entry whose `selftest` fails must not be trusted.
@@ -24,6 +26,8 @@ bin/llamp-index update --name … [--what …] [--bin …] [--selftest …] [--n
 bin/llamp-index retire --name … [--keep-searchable]   # = unregister/remove/drop: index-only, bin stays, path declined
 bin/llamp-index install [--dry-run] [--force]   # wire a machine: AGENTS.md blurb + skill + lane links
 bin/llamp-index seed [--db …] [--top N] [--llm '<cmd>']  # initial seeding from a session DB
+bin/llamp-index cost [--db …] [--session IDS] [--limit N]  # what a session billed, and whether it ran an llamp
+python3 bench/battery.py prep --spec bench/specs/synth.json  # four treatments of one task, isolated sessions
 ```
 
 **Prefer `update` to `add`.** A new capability is a new *feature of an existing llamp* unless the
@@ -83,4 +87,16 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - notes: pipx owns this install (~/.local/share/pipx/venvs/unittest-parallel): never vendor it into the lane, and its venv is NOT the lane's venvs/. Recipe: run from the project root with -s . -t . -p 'test_*.py' so package-qualified imports (tests.test_x) keep working and the project's own tests/__init__.py setup still runs. Needs a package: tests/__init__.py must exist, or -t . breaks the imports in a separate worker process. Narrow with -k SUBSTRING or -p test_module.py; cap workers with -j 4 when the suite spawns real subprocesses or is IO-heavy; --level class/test for finer splits; -v per test, -f fail-fast, --coverage when numbers are wanted. FALL BACK to plain python3 -m unittest for ONE module or one failing test, and re-run SERIALY before trusting a failure that only appears under parallelism (shared module-level state, setUpModule ordering, global monkey-patching). GUI gotcha: a GTK/pycairo suite dies in this runner with 'No module named gi' or 'cairo' when its venv cannot see system site-packages - the setting to check is that venv's pyvenv.cfg (include-system-site-packages = true), NOT the test code.
 - updated: 2026-11-30T20:07:22
 - bin-external: true
+
+
+### token-battery
+- what: measures what a lane is worth — runs one task four ways in isolated headless OpenCode sessions (no lane at all; a lane missing the program AND its binary; a lane at a commit missing the feature; the lane as it is) and reads each run's billed tokens out of that run's own session DB, then grades each answer's whole published text against ground truth: prompt-side vs billed tokens, bins run vs bins read vs scripts derived, and a savings ratio against the no-lane control
+- when: before claiming a lane or an llamp saved anything, before arguing which entry to keep, and whenever the answer to "how do you know?" is a memory rather than a table; also to re-check a lane after a big change
+- bin: bench/battery.py
+- env: none (stdlib only; needs `opencode` on PATH and a model the OpenCode install can reach, since each run gets its own XDG_CONFIG_HOME and sees only the provider config you copy in)
+- selftest: selftests/token-battery.py
+- tier: measured
+- notes: A battery is a spec (bench/specs/*.json): lanes (commit + strip + drop_files), the two task texts, workspace files, and the facts to grade. `specs/synth.json` is self-contained — `prep` synthesizes GGUF fixtures whose ground truth is known by construction, so facts are generated rather than hand-written; `specs/gguf-accounting.json` is the published battery (three real weight files supplied with `--fixture`, pinned lane commits). Isolation is the measurement: per-run XDG dirs and HOME, PATH holding only that treatment's lane bins, `git archive` copies of pinned commits so no agent can touch a real lane or index, per-run scratch, and the control metered against the FULL index as the contamination check (an empty `bins run` line proves nothing leaked). Two rules that decide whether a number means anything: **a create treatment must drop the BINARY, not only the index entry** — a lane copy that still ships the program is a reuse run wearing a create label; and **run the sessions one at a time** — concurrent runs on one served decode queue on each other and every number moves. Each primary is followed by a second task in the same workspace and DB (the control too): a lane that was built or extended pays once and then bills like the reuse run, and the follow-up is where the difference is largest. Measured battery, 2026-12-04, one local model, n=1 per treatment: reuse 3.21x cheaper prompt-side than no-lane (125,343 vs 401,858) and the only treatment that answered every fact; creating the missing program cost 117,225 tokens MORE than the control (519,083) while buying a permanent answer — its follow-up cost 12.5x less than the control's; extending the existing program cost 3.39x the control's tokens and was the only treatment that touched the lane (12 runs, 1 read, 10 writes) while staying 11/12 correct. Caveats the harness states rather than hides: prompt-side is cache-read-dominated so it tracks tool-call count; grading is presence-of-a-number, not prose quality; one session per treatment is one sample; and "no lane" is not "no tooling" — a system-installed converter was readable in every treatment including the control.
+- updated: 2026-12-05T00:00:00
+- bin-external: false
 

@@ -18,6 +18,41 @@ things together:
 
 No runtime, no dependency, no service. **llamp is markdown plus the programs it points at.**
 
+## What it is worth, measured
+
+One task — byte-account two weight files, then a second pair — run four ways in four isolated headless
+sessions on one local model, with the tokens read out of each run's own session DB
+(`bench/battery.py`, spec `bench/specs/gguf-accounting.json`):
+
+| treatment | what the agent had | prompt-side, task 1 | task 2 | both | vs control | facts right |
+|---|---|---:|---:|---:|---:|---|
+| **reuse** | the indexed program already answers it | 125,343 | 91,627 | 216,970 | **7.31× cheaper** | 12/12 + 7/7 |
+| **create** | the entry *and its binary* removed, so the program gets written | 519,083 | 89,731 | 608,814 | 2.60× cheaper | 11/12 + 7/7 |
+| **extend** | the program there, the needed feature not, so the feature gets added | 1,360,363 | 95,561 | 1,455,924 | 1.09× cheaper | 11/12 + 7/7 |
+| **baseline** | no lane: no skill, no index, no bin on PATH | 401,858 | 1,183,500 | 1,585,358 | — | 11/12 + 7/7 |
+
+What the numbers actually say:
+
+- **Reuse is the cheap case, and it is also the correct one**: 3.21× fewer prompt-side tokens on the
+  task itself, 8 tool calls instead of 18, and the only treatment that answered every fact. It ran the
+  indexed bin 5 times and derived nothing.
+- **Re-derivation is not a one-time cost.** The control wrote its parser (401,858), and on the second
+  task wrote five more scripts, because the first one was scratch-space debris 42 minutes gone — its
+  follow-up is the most expensive session in the battery and 12.9× the reuse run's.
+- **A lane you build pays once.** Creating the missing program cost 117,225 tokens *more* than the
+  control on the first task, then 13.2× *less* on the second: both tasks together still came out 2.60×
+  cheaper than the control, and afterwards the program exists.
+- **Extending is the expensive treatment** — 0.30× the control's tokens on the task — and it is the only
+  one that leaves the lane better than it found it: 12 runs, 1 read, 10 writes, an in-place edit of the
+  existing program (950 → 1010 lines) with its probe still passing. Judge a lane by its follow-up
+  column: 89–96k for every treatment that left a program behind, 1,183,500 for the one that left nothing.
+
+Caveats, stated rather than hidden: one session per treatment (`n=1` — the direction of a 7× is
+trustworthy, its third digit is not); prompt-side tokens are cache-read dominated, so the column tracks
+tool-call count as much as cleverness; the comparison is only valid because every session got the same
+task text, model and variant; and *no lane* is not *no tooling* — a system-installed converter was
+readable to the control too. `bench/README.md` lists what else the battery cannot measure.
+
 ## Install — recommended: let the CLI wire the machine
 
 ```bash
@@ -87,6 +122,67 @@ for a script written to a temp dir the DB is the route.
 
 Then read `SKILL.md` — it carries the pre-task hook (screen the task against the index) and the
 post-task hook (sweep scratch for a script worth promoting).
+
+## Measuring what the lane saved
+
+`cost` answers the question a lane exists to answer, with numbers from the harness's own session DB:
+*did running a program the index already owns cost fewer tokens than re-deriving one?*
+
+```bash
+llamp-index cost --limit 10                              # the 10 most recent sessions
+llamp-index cost --session ses_x,ses_y --json            # the exact pairs you are comparing
+llamp-index cost --dir ~/experiments --since 1764000000000   # epoch ms
+```
+
+Per session it prints the billed token columns, two sums, and the reuse evidence:
+
+- **prompt-side** = `input + cache read + cache write` — everything the model was shown, which is where
+  a context-injecting lane does its damage or its good. **billed total** adds `output + reasoning`.
+  OpenCode stores these as cumulative per-session columns: there are no per-turn usage rows in the DB,
+  so a session is one number, not a curve.
+- **`bins run`** — indexed bins the session *executed*, matched at the executable slot of each simple
+  command (`bin/gguf-sections …`, `python3 bin/x.py`, `~/.local/bin/x`, and the command inside
+  `bash -c '…'`). Naming a bin in an argument (`grep -n gguf-sections README.md`) or reading its source
+  is reported separately, never as reuse: that precision is the difference between a measured saving and
+  a fabricated one. **`scripts derived`** counts the `.py`/`.sh` files the session wrote for itself;
+  **`scripts read`** counts the ones it opened and ran without writing — the pair is the whole
+  reuse-versus-re-derive question in two columns.
+- A **lane rollup** groups the sessions into *used an indexed bin* vs *never touched one* and prints each
+  group's mean prompt-side tokens beside its mean scripts derived and read, then the gap, next to the
+  caveat that decides whether the gap means anything: the compared sessions must be the same task, the
+  same model, the same variant. `cost` reports those columns; it does not guarantee them.
+
+`cost` reads OpenCode's v2 DB (`session_v2` + `session_part`) and refuses everything else with a pointer
+to the token-meter entry (`opencode-sleep-bridge --tokens`), which is the general reader: either schema,
+session-to-session delta tables, and instruction hashes (proof that a session actually saw a given
+AGENTS.md). `cost` is kept separate because it is the half that needs the INDEX open — without it there
+is nothing to compare the session against.
+
+### Arranging the comparison: `bench/battery.py`
+
+`cost` measures sessions you happened to run. The battery arranges the comparison instead of hoping one
+showed up: **one task text, four treatments, four isolated headless sessions** — no lane at all; a lane
+missing the program *and its binary*; a lane at a commit missing the feature the task needs; the lane as
+it is now — each primary followed by a second task in the same workspace and DB, the control included.
+It then reads the token columns out of each run's own DB and grades each answer's published text against
+ground truth it either generated (synthesized weight files) or was told (a spec's `facts`).
+
+```bash
+python3 bench/battery.py prep --dir /tmp/battery --spec bench/specs/synth.json --model <provider/model>
+python3 bench/battery.py checklist --dir /tmp/battery --spec bench/specs/synth.json
+python3 bench/battery.py run baseline --dir /tmp/battery --spec bench/specs/synth.json
+python3 bench/battery.py measure baseline --dir /tmp/battery --spec bench/specs/synth.json
+# … create, reuse, and the three -follow runs, ONE AT A TIME …
+python3 bench/collect.py --dir /tmp/battery --spec bench/specs/synth.json
+python3 bench/grade.py --dir /tmp/battery --spec bench/specs/synth.json
+```
+
+`bench/README.md` documents the spec format, the isolation that makes a run's number mean something
+(per-run XDG dirs and `HOME`, PATH holding only that treatment's lane bins, `git archive` copies of
+pinned commits so no agent can reach a real lane or index), and what the battery deliberately does not
+measure. `selftests/token-battery.py` is its probe: the fixtures it synthesizes must close under the
+lane's own byte accountant, with the planted one-byte difference found in the right tensor at the byte
+the writer chose.
 
 ## The index format
 
@@ -225,11 +321,11 @@ unittest-parallel -s . -t . -p 'test_*.py'
 python3 -m unittest tests.test_llamp_units
 ```
 
-Measured on this box: 104 tests, 22.4 s under the parallel runner and 31.5 s serial. The wall time is
-the TUI module's (its 5 tests bundle the plugin with esbuild and take 22.2 s alone; the runner
-overlaps them with the other 99, which cost 9.3 s serial) — and the lane therefore tests its own
-bookkeeping CLI with a program the lane indexes, which is the cheapest proof that the recipe in
-the entry's notes is real. What the suite covers:
+Measured on this box: 135 tests, 22.4 s under the parallel runner and 35.8 s serial. The wall time is
+the TUI module's (its 5 tests bundle the plugin with esbuild and take 22.2 s alone; the runner overlaps
+them with the other 130, which cost 13.6 s serial) — and the lane therefore tests its own bookkeeping
+CLI with a program the lane indexes, which is the cheapest proof that the recipe in the entry's notes is
+real. What the suite covers:
 
 | module | covers |
 |---|---|
@@ -239,6 +335,8 @@ the entry's notes is real. What the suite covers:
 | `test_tui_popup.py` | the review popup tested AS a surface: esbuild bundles the real `opencode/llamp-review/tui.tsx`, a driver runs `/llamp` against a fixture HOME, and the rendered dialog tree, the toasts, the row ordering and the empty-queue state come back as JSON |
 | `test_gguf_probe_sample.py` | the GGUF probe's sample ladder: a weight-sized file wins over a smaller non-weight GGUF, both window edges are asserted (at-or-above the floor, and a 10 GiB checkpoint loses to the pinned test model), a verified cached model is used without any socket step, a cached copy that does not hash is rejected and re-fetched, a fetched payload that does not hash leaves nothing behind, `LLAMP_GGUF_FETCH=0` forbids the download but not a verified cache, a pinned sample outranks the search, an unreadable pin is a miss rather than a crash, and an empty root exits 2 (NO SAMPLE) instead of 0 |
 | `test_gguf_remote.py` | the bin's URL mode, served from fixture bytes by injected `head`/`rng`: a remote GGUF account equals the local one number-for-number while fetching 65 KiB of a 4 MB file; one request for a file inside the window and contiguous, gapless ranges when the prefix grows past it; the transfer cap clamps the window instead of being overshot; a published digest is trusted only in 64-hex form and a 40-hex git blob hash is refused; the three shapes of a broken file print the three different messages; `--same-tensors` refuses a URL and says which command answers remotely |
+| `test_llamp_cost.py` | the token meter: a v2 fixture DB (or a real one via `--db`) yields per-session prompt-side and billed totals, `bins_invoked` matched only at a shell command's executable slot (`grep -n gguf-sections README.md` is not reuse), `bins_touched` split read vs written, `scripts_derived` written vs `scripts_read` opened-only, the used/unused rollup with both script columns, and the three refusals (no session matched, no token accounting, a legacy store pointed at `opencode-sleep-bridge --tokens`) |
+| `test_bench_synth.py` | the battery's fixture writer, with no OpenCode and no model: regions close on the real file size and tensors run contiguous to EOF; packed sizes follow llama.cpp's block math (Q4_0 32 elements per 18 B, Q8_0 per 34); the tensors the generated facts call identical ARE byte-identical read back, and the planted one-byte difference lands inside exactly one tensor; two builds in two processes with different `PYTHONHASHSEED` write byte-identical files (the randomized-`hash(name)` seed this writer had, which made "identical" meaningless); and every fact needle is a figure the writer actually reported |
 
 No test in the lane opens a socket. The remote path is asserted through `parse_remote(url, head=…, rng=…)`,
 which takes its two request shapes as arguments, and the probe's ladder through an injected fetcher and

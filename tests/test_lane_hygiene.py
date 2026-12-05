@@ -25,11 +25,11 @@ PUBLIC = ["llamp.md", "README.md", "SKILL.md"]
 def public_files():
     for name in PUBLIC:
         yield LANE / name
-    for sub in ("bin", "selftests", "tests"):
+    for sub in ("bin", "selftests", "tests", "bench"):
         d = LANE / sub
         if d.is_dir():
             for f in sorted(d.rglob("*")):
-                if f.is_file() and f.suffix in (".py", "") and "__pycache__" not in f.parts:
+                if f.is_file() and f.suffix in (".py", "", ".md", ".json") and "__pycache__" not in f.parts:
                     yield f
     tui = LANE / "opencode" / "llamp-review" / "tui.tsx"
     if tui.is_file():
@@ -49,14 +49,18 @@ class TestNoMachinePaths(unittest.TestCase):
 
     def test_an_in_lane_entry_is_index_relative(self):
         """`bin-external: false` and a RELATIVE `bin:` are the same claim stated twice: an entry
-        that says the lane owns the source must not bake in one machine's path."""
+        that says the lane owns the source must not bake in one machine's path. The lane's programs
+        sit in `bin/` and in `bench/`; what the rule protects is relativity, not one directory name."""
         for section in INDEX.read_text(encoding="utf-8").split("### ")[1:]:
             ext = re.search(r"^- bin-external: (.*)$", section, re.M)
             raw = re.search(r"^- bin: (.*)$", section, re.M)
             if not ext or not raw or not ext.group(1).strip().lower() == "false":
                 continue
-            self.assertTrue(raw.group(1).startswith("bin/"),
-                            f"external:false but the path is not index-relative: {raw.group(1)!r}")
+            value = raw.group(1).strip()
+            self.assertTrue(value.startswith(("bin/", "bench/")),
+                            f"external:false but the path is not index-relative: {value!r}")
+            self.assertNotRegex(value, r"^(/|~)", f"external:false yet the bin is an absolute or home path: {value!r}")
+            self.assertTrue((LANE / value).exists(), f"{value}: an in-lane bin the clone does not contain")
 
 
 class TestEntryFields(unittest.TestCase):

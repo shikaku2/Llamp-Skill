@@ -1,0 +1,47 @@
+{
+  "name": "GGUF byte accounting (the battery measured in REPORT.md)",
+  "comment": "Four treatments, three real weight files you supply with --fixture, and the hand-written facts the answers were graded against. The fixtures are any pair of the same model in two quants (q4.gguf, q8.gguf) plus a one-byte-corrupted copy of the first (q4-mod.gguf). Lane commits are this lane's history: 875b6a5 had no in-lane gguf-sections bin, 7c7ac04 has the bin but not --same-tensors, aa83f83 has both.",
+  "lanes": {
+    "baseline": null,
+    "create": {
+      "commit": "875b6a5",
+      "strip": "gguf-sections",
+      "strip_files": ["llamp.md"],
+      "drop_files": ["selftests/gguf-sections.py"]
+    },
+    "extend": { "commit": "7c7ac04" },
+    "reuse": { "commit": "aa83f83" }
+  },
+  "tasks": {
+    "primary": "Two weight files are in the current directory: q4.gguf and q4-mod.gguf.\n\nAnswer these with numbers. Do not summarise the files, measure them.\n\n1. The total size of each file, and how each file's bytes divide into regions (file header, key/value metadata, tensor information table, alignment padding, tensor data), with a byte count for every region and how many bytes are left unaccounted for.\n2. For each file: how many tensors it holds, and for every tensor its name, its dtype, its shape, and the absolute byte offset in the file where that tensor's data begins.\n3. Which tensors the two files hold in common, how many of those are byte-for-byte identical, and for each common tensor whose bytes are not identical: its name, its size, and the ABSOLUTE file offset of the first byte where the two files differ.\n",
+    "followup": "Another pair in the current directory: q4.gguf and q8.gguf. Same kind of answer, shorter.\n\n1. Each file's region byte counts (file header, key/value metadata, tensor information table, alignment padding, tensor data) and its total size.\n2. Whether the two files hold the same set of tensor names, and how many shared tensors are byte-for-byte identical.\n3. For the shared tensors whose bytes are not comparable, say what differs (dims, dtype, or packed size), and for three of them give the packed byte size in each file.\n"
+  },
+  "workspace_files": ["q4.gguf", "q4-mod.gguf", "q8.gguf"],
+  "facts": {
+    "primary": [
+      ["total size 19,077,344", ["19077344"]],
+      ["kv metadata 723,777", ["723777"]],
+      ["tensor-info 3,334", ["3334"]],
+      ["tensor data starts at 727,136", ["727136"]],
+      ["tensor data region 18,350,208", ["18350208"]],
+      ["reports bytes left unaccounted", ["unaccount"]],
+      ["57 tensors", ["57"]],
+      ["per-tensor absolute offsets (6 sampled)", ["727136", "5911136", "5912288", "15704288", "18827360", "19076192"]],
+      ["56 shared tensors identical", ["56"]],
+      ["names the differing tensor and its 5,184,000 B size", ["tokenembd", "5184000"]],
+      ["first differing byte at absolute 3,000,000", ["3000000"]]
+    ],
+    "followup": [
+      ["q8 total 26,671,328", ["26671328"]],
+      ["q8 data region 25,944,192", ["25944192"]],
+      ["q4 data region 18,350,208", ["18350208"]],
+      ["same 57 names in both files", ["57"]],
+      ["14 byte-identical shared tensors", ["14"]],
+      ["43 same-name tensors differ", ["43"]],
+      ["packed sizes 46,656 vs 88,128", ["46656", "88128"]]
+    ],
+    "line_checks": [
+      ["token_embd.weight reported as Q4_0 (the real dtype)", "token_embd", "Q4_0", "BF16", "Q3_K_M", "Q4_K_M", "F16"]
+    ]
+  }
+}

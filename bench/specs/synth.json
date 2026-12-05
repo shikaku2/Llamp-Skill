@@ -1,0 +1,20 @@
+{
+  "name": "synthetic weight-file accounting (no model files needed)",
+  "comment": "The self-contained battery: battery.py prep synthesizes the three fixtures, so the ground truth is known by construction and facts.json is generated. Three treatments, because a generic lane has no known 'feature missing' commit; add \"extend\": {\"commit\": \"<sha>\"} if yours does. A create treatment must remove the BINARY too, not only the index entry: HEAD ships bin/gguf-sections, and a lane copy that still has it on PATH is a reuse run wearing a create label.",
+  "lanes": {
+    "baseline": null,
+    "create": {
+      "commit": "HEAD",
+      "strip": "gguf-sections",
+      "strip_files": ["llamp.md", "SKILL.md"],
+      "drop_files": ["bin/gguf-sections", "selftests/gguf-sections.py"]
+    },
+    "reuse": { "commit": "HEAD" }
+  },
+  "tasks": {
+    "primary": "Two weight files are in the current directory: q4.gguf and q4-mod.gguf.\n\nAnswer these with numbers. Do not summarise the files, measure them.\n\n1. The total size of each file, and how each file's bytes divide into regions (file header, key/value metadata, tensor information table, alignment padding, tensor data), with a byte count for every region and how many bytes are left unaccounted for.\n2. For each file: how many tensors it holds, and for every tensor its name, its dtype, its shape, and the absolute byte offset in the file where that tensor's data begins.\n3. Which tensors the two files hold in common, how many of those are byte-for-byte identical, and for each common tensor whose bytes are not identical: its name, its size, and the ABSOLUTE file offset of the first byte where the two files differ.\n",
+    "followup": "Another pair in the current directory: q4.gguf and q8.gguf. Same kind of answer, shorter.\n\n1. Each file's region byte counts (file header, key/value metadata, tensor information table, alignment padding, tensor data) and its total size.\n2. Whether the two files hold the same set of tensor names, and how many shared tensors are byte-for-byte identical.\n3. For the shared tensors whose bytes are not comparable, say what differs (dims, dtype, or packed size), and for three of them give the packed byte size in each file.\n"
+  },
+  "workspace_files": ["q4.gguf", "q4-mod.gguf", "q8.gguf"],
+  "synth": { "architecture": "battery" }
+}

@@ -109,7 +109,7 @@ One `### name` section, one field per line. Keep the field names exactly:
 ## The optional CLI
 
 `bin/llamp-index` is deterministic bookkeeping only — no model calls, stdlib only:
-`list check review add update selftest envs install seed recover pending`. It exists so the index cannot accumulate
+`list check review add update selftest envs install seed recover cost pending`. It exists so the index cannot accumulate
 typos (it refuses to index a `bin` or `selftest` path that is not there, and rewrites sections rather
 than regenerating prose). Nothing here requires it: hand-editing `llamp.md` is a valid workflow, and a
 failing probe is the real safety net.
@@ -129,6 +129,23 @@ failing probe is the real safety net.
 - **`recover <path>`** rebuilds a script the scratch clock deleted: the DB keeps every `write` content
   and every `edit` diff, so replaying them in time order restores the last state the model had. It
   reports how many edits applied and how many missed — a partial reconstruction is never called exact.
+- **`cost`** measures the claim the whole lane rests on: did having the program already there change
+  what the session billed? For each session it reads the billed tokens out of the DB (prompt-side =
+  input + cache read + cache write, everything the model was shown; billed total adds output +
+  reasoning) and answers the index-specific half: which indexed bins the session actually **ran**,
+  which ones it merely read or edited, and which scripts it derived from scratch instead — reported as two
+separate lists, `scripts_derived` (a `write`, `edit` or a shell redirect created it) and `scripts_read`
+(it opened an existing script and ran it): the whole reuse-versus-re-derive question turns on that
+split, and `--json` prints full paths for each. Attribution
+  is strict on purpose — only the executable slot of a shell command counts, so `grep -n gguf-sections
+  README.md` is not reuse and reading a bin's source is not running it; over-counting there is how a
+  fake saving gets produced. The rollup groups the sessions by bin use and prints, per group, the mean
+  prompt-side tokens beside the mean scripts derived and scripts read, then the gap between the groups,
+  with the caveat beside it: the gap means anything only if the compared sessions are the same task,
+  model and variant — which is what `bench/battery.py` arranges for you (see below). OpenCode's v2 DB only — a legacy store is refused and pointed at the token-meter entry
+  (`opencode-sleep-bridge --tokens`), which is where plain per-session accounting, session-to-session
+  deltas, and instruction hashes live. `cost` is the half that needs the INDEX; without the index it
+  has nothing to compare the session against.
 - **`pending refresh / approve N / deny N / clear`** is the queue that UI or a human acts on. `refresh`
   is the scratch sweep written to `~/.agents/llamp/pending.json` (declines and already-indexed bins are
   filtered inside the sweep, so a refused script is never offered again and `review` cannot drift from
@@ -139,6 +156,29 @@ failing probe is the real safety net.
   `SUPERSEDED`, not offered: it is the earlier draft of a program the index already has (measured:
   a bash draft of `ksmprofit.sh` surfaced after the `ksm-profit` llamp was registered minutes
   later). A namesake NEWER than the registration is `UPDATE` — a real extend candidate.
+
+## What a lane is worth: `bench/battery.py`
+
+`cost` measures sessions you happened to run. `bench/battery.py` arranges the comparison instead of
+hoping for one: the same task text, run four ways in four isolated headless OpenCode sessions —
+**baseline** (no lane at all: no skill, no index, no lane bin on PATH), **create** (the index entry
+*and its binary* removed, so the program must be written), **extend** (the lane at a commit where the
+program exists but the feature the task needs does not), **reuse** (the lane as it is). Each primary
+run is followed by a second task in the same workspace and DB, baseline included.
+
+```bash
+python3 bench/battery.py prep --dir /tmp/battery --spec bench/specs/synth.json --model <…>
+python3 bench/battery.py checklist --dir /tmp/battery   # proves the isolation held
+python3 bench/battery.py run baseline --dir /tmp/battery    # then measure, then baseline-follow, …
+python3 bench/collect.py --dir /tmp/battery && python3 bench/grade.py --dir /tmp/battery
+```
+
+Read the ratios against the control, and read `scripts_derived` beside them: that is the difference
+between a session that ran last week's parser and one that wrote a new one from scratch. Two rules
+decide whether the number means anything — **run the sessions one at a time** (concurrent runs on one
+served decode queue contend, and every figure moves), and **a create treatment must drop the binary,
+not only the index entry** (a lane copy that still ships the program is a reuse run wearing a create
+label). `bench/README.md` states the isolation, the spec format, and what the battery cannot measure.
 
 ## Choosing an llamp: two judgement passes at approve time
 
