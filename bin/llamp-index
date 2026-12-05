@@ -15,6 +15,11 @@ Zero model calls: `check` scores by token overlap against the index's own what/w
 which on a handful of well-named entries beats any embedding router (and skips the
 measured mis-route-grows-with-N problem entirely). The judgement "is this script general?"
 is deliberately left to the caller: this tool lists candidates and refuses to promote.
+
+Three subcommands read a harness session store instead of the index: `seed` (what programs the
+harness derived), `recover` (rebuild one that aged out of scratch), `cost` (what a session billed,
+and whether it used a program the index already owns). `cost` is the effectiveness measurement:
+reuse of an indexed bin versus re-deriving one, in billed tokens.
 """
 import argparse
 import json
@@ -1075,6 +1080,252 @@ def cmd_seed(a) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- cost
+
+# Two readers of the same session DB, answering different questions. `seed` asks what the harness
+# WROTE: which programs it derived, ranked by derivation cost. `cost` asks what it PAID, and
+# whether it used a program the index already owns. The per-session meter — token columns on
+# either schema, delta tables, instruction hashes — is `opencode-sleep-bridge --tokens`; this
+# subcommand is the half that cannot exist without the INDEX, because "did the run reuse a lane
+# bin or re-derive one?" is unanswerable without knowing what the lane has. v2 schema only.
+
+TOK_COLS = {"input": "tokens_input", "output": "tokens_output", "reasoning": "tokens_reasoning",
+            "cache_read": "tokens_cache_read", "cache_write": "tokens_cache_write"}
+INTERP = {"python", "python2", "python3", "bash", "sh", "zsh", "node", "deno", "bun", "sudo",
+          "time", "env", "command", "exec", "nohup", "stdbuf"}
+
+
+def _lane_bins(es: list, index_file: str) -> tuple:
+    """(realpath -> entry name, entry name -> regex).
+
+    Both the entry NAME and the bin FILE's basename are needles, because they differ: the entry
+    `ksm-profit` is invoked as `ksmprofit.py`. The regex refuses a needle embedded in a longer
+    word, so `--index`-adjacent prose does not match.
+    """
+    paths, rx = {}, {}
+    for e in es:
+        needles = {e["name"]}
+        for field in ("bin", "selftest"):
+            raw = e.get(field, "") or ""
+            if not raw or raw == "-":
+                continue
+            p = abs_path(raw, index_file)
+            paths[os.path.realpath(str(p))] = e["name"]
+            needles.add(p.name)
+        alt = "|".join(re.escape(n) for n in sorted(needles, key=len, reverse=True))
+        rx[e["name"]] = re.compile(rf"(?<![\w.])({alt})(?![\w])")
+    return paths, rx
+
+
+def _called_bins(cmd: str, rx: dict) -> set:
+    """Which indexed bins this shell command actually RUNS.
+
+    Only the executable slot of each simple command counts. `grep -n gguf-sections README.md`
+    NAMES a bin without using it, and charging that as reuse is precisely the error a
+    token-savings measurement cannot afford: it would make reading about a tool look like using it.
+    """
+    out = set()
+    for seg in re.split(r"&&|\|\||[;|\n()]", cmd):
+        words = [w for w in seg.strip().split() if w]
+        i = 0
+        while i < len(words) and (words[i] in INTERP or words[i].startswith("-")):
+            i += 1
+        if i >= len(words):
+            continue
+        head = words[i].strip("\"'")
+        for name, r in rx.items():
+            if r.fullmatch(head) or r.fullmatch(os.path.basename(head)):
+                out.add(name)
+    return out
+
+
+def _model_label(blob) -> str:
+    """`providerID/id#variant`, because a comparison across sessions is only a comparison if the
+    same model AND the same reasoning variant were pinned in both."""
+    try:
+        d = json.loads(blob or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return str(blob)
+    if not isinstance(d, dict):
+        return str(blob)
+    out = f"{d.get('providerID') or '?'}/{d.get('id') or '?'}"
+    if d.get("variant"):
+        out += f"#{d['variant']}"
+    return out
+
+
+def cmd_cost(a) -> int:
+    """What the indexed bins were worth: per-session billing, and whether the session called a
+    program the lane already has or wrote a new one instead.
+
+    Exit 0 with a report; 1 REFUSEs: no session DB, a DB that is not the v2 schema, a
+    `session_v2` with no token columns, or no session matched the selection.
+    """
+    con = _open_db(a)
+    if con is None:
+        return 1
+    con.row_factory = sqlite3.Row
+    tables = {r[0] for r in con.execute("select name from sqlite_schema where type='table'")}
+    if not {"session_v2", "session_part"} <= tables:
+        print(f"REFUSE: not a v2 session DB (tables here: {', '.join(sorted(tables))[:120]}). "
+              "For the legacy schema use `opencode-sleep-bridge --tokens`, which reads both.")
+        return 1
+    cols = {r[1] for r in con.execute("PRAGMA table_info(session_v2)")}
+    missing = sorted(set(TOK_COLS.values()) - cols)
+    if missing:
+        print(f"REFUSE: session_v2 carries no token accounting (missing {', '.join(missing)})")
+        return 1
+
+    es = parse_index(Path(a.index))
+    bin_paths, bin_rx = _lane_bins(es, a.index)
+    lane_root = str(Path(a.index).resolve().parent)
+
+    ids = [s for item in (a.session or []) for s in item.split(",") if s.strip()]
+    where, params = [], []
+    if ids:
+        where.append(f"id IN ({', '.join('?' for _ in ids)})")
+        params += ids
+    if a.dir:
+        where.append("directory LIKE ?")
+        params.append(a.dir if "%" in a.dir else a.dir + "%")
+    if a.since:
+        where.append("time_created >= ?")
+        params.append(a.since)
+    sql = "select * from session_v2"
+    if where:
+        sql += " where " + " and ".join(where)
+    sql += "" if ids else f" order by time_created desc limit {int(a.limit)}"
+    rows = list(con.execute(sql, params))
+    if not rows:
+        print("REFUSE: no session matched this selection (--session IDS / --dir / --since / --limit)")
+        return 1
+    if ids:
+        # An explicit list keeps the order it was given in: the first id is the one the others
+        # are compared against, and a report whose rows arrived in index order is not that.
+        rows.sort(key=lambda r: ids.index(r["id"]))
+
+    reports = []
+    for row in rows:
+        sid = row["id"]
+        tok = {k: row[c] or 0 for k, c in TOK_COLS.items()}
+        shown = tok["input"] + tok["cache_read"] + tok["cache_write"]
+        end = row["time_idle"] or row["time_updated"]
+        wall = round((end - row["time_created"]) / 60000.0, 2) if end else None
+        invoked, touched, tools = {}, {}, 0
+        # `derived` is what the session WROTE (a write part, an edit part, or a shell redirect);
+        # `read_only` is a script it only opened. The two are the difference between re-deriving a
+        # procedure and reusing one, which is the whole reason this subcommand exists, so they are
+        # not merged: a session that read last week's parser and ran it derived nothing.
+        derived, read_only = set(), set()
+        for (raw,) in con.execute("select data from session_part where session_id=? and type='tool'",
+                                 (sid,)):
+            try:
+                j = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            name = j.get("name") or ""
+            inp = (j.get("state") or {}).get("input") or {}
+            if not name:
+                continue
+            tools += 1
+            if name == "shell":
+                cmd = str(inp.get("command") or "")
+                for b in _called_bins(cmd, bin_rx):
+                    invoked[b] = invoked.get(b, 0) + 1
+                for rx in (WRITE_RE, TEE_RE):
+                    for m in rx.finditer(cmd):
+                        derived.add(f"{m.group(1)}.{m.group(2)}")
+            elif name in ("read", "edit", "write"):
+                p = os.path.realpath(str(inp.get("path") or ""))
+                if p in bin_paths:
+                    how = "read" if name == "read" else "written"
+                    hit = touched.setdefault(bin_paths[p], {})
+                    hit[how] = hit.get(how, 0) + 1
+                elif re.search(r"\.(py|sh)$", p) and not p.startswith(lane_root + os.sep):
+                    (read_only if name == "read" else derived).add(p)
+        reports.append({
+            "session_id": sid, "title": row["title"] or row["slug"] or "", "directory": row["directory"] or "",
+            "agent": row["agent"] or "", "model": _model_label(row["model"]),
+            "tokens": tok, "prompt_side_tokens": shown,
+            "billed_total_tokens": shown + tok["output"] + tok["reasoning"],
+            "cost": row["cost"], "wall_minutes": wall, "tool_calls": tools,
+            "bins_invoked": invoked, "bins_touched": touched,
+            "scripts_derived": sorted(derived), "scripts_read": sorted(read_only - derived),
+            "used_lane": bool(invoked or touched),
+        })
+    con.close()
+
+    def mean(vals):
+        return round(sum(vals) / len(vals), 1) if vals else 0
+
+    used = [r for r in reports if r["used_lane"]]
+    unused = [r for r in reports if not r["used_lane"]]
+    rollup = {
+        "sessions": len(reports),
+        "used_an_indexed_bin": len(used),
+        "never_touched_one": len(unused),
+        "used": {"mean_prompt_side_tokens": mean([r["prompt_side_tokens"] for r in used]),
+                 "mean_billed_total_tokens": mean([r["billed_total_tokens"] for r in used]),
+                 "mean_tool_calls": mean([r["tool_calls"] for r in used]),
+                 "mean_scripts_derived": mean([len(r["scripts_derived"]) for r in used]),
+                 "mean_scripts_read": mean([len(r["scripts_read"]) for r in used])},
+        "unused": {"mean_prompt_side_tokens": mean([r["prompt_side_tokens"] for r in unused]),
+                   "mean_billed_total_tokens": mean([r["billed_total_tokens"] for r in unused]),
+                   "mean_tool_calls": mean([r["tool_calls"] for r in unused]),
+                   "mean_scripts_derived": mean([len(r["scripts_derived"]) for r in unused]),
+                   "mean_scripts_read": mean([len(r["scripts_read"]) for r in unused])},
+    }
+    if a.json:
+        print(json.dumps({"index": a.index, "sessions": reports, "rollup": rollup}, indent=1, sort_keys=True))
+        return 0
+
+    print(f"index: {a.index}\n{len(reports)} session(s): what each billed, and whether it used a program "
+          "the index already owns.\nprompt-side = input + cache read + cache write (everything the model "
+          "was shown); billed total adds output + reasoning. Cumulative over the session.\n")
+    for r in reports:
+        t = r["tokens"]
+        print(f"== {r['session_id']}  {r['title'][:70]}")
+        print(f"   model        {r['model']}   agent {r['agent']}   {r['directory']}")
+        print(f"   billed       input {t['input']:,}  output {t['output']:,}  reasoning {t['reasoning']:,}")
+        print(f"                cache read {t['cache_read']:,}  cache write {t['cache_write']:,}  "
+              f"cost {r['cost'] if r['cost'] is not None else 0:.4f}")
+        print(f"   prompt-side  {r['prompt_side_tokens']:,}   billed total {r['billed_total_tokens']:,}   "
+              f"wall {r['wall_minutes']} min   tool calls {r['tool_calls']}")
+        if r["bins_invoked"]:
+            print("   bins run     " + ", ".join(f"{k} {v}" for k, v in sorted(r["bins_invoked"].items())))
+        if r["bins_touched"]:
+            parts = [f"{k} " + " ".join(f"{how} {n}" for how, n in sorted(h.items()))
+                     for k, h in sorted(r["bins_touched"].items())]
+            print("   bins read/edited  " + ", ".join(parts))
+        if r["scripts_derived"]:
+            print(f"   scripts derived {len(r['scripts_derived'])}  " +
+                  ", ".join(Path(p).name for p in r["scripts_derived"][:8]))
+        if r["scripts_read"]:
+            print(f"   scripts read (not written) {len(r['scripts_read'])}  " +
+                  ", ".join(Path(p).name for p in r["scripts_read"][:8]))
+        if not r["bins_invoked"] and not r["bins_touched"] and not r["scripts_derived"] \
+                and not r["scripts_read"]:
+            print("   no indexed bin used, no script written")
+        print()
+
+    print("---- lane rollup ----")
+    print(f"{'group':<28} {'sessions':>8} {'prompt-side':>12} {'billed total':>13} {'tools':>7} "
+          f"{'scripts':>8} {'read':>6}")
+    for label, group in (("used an indexed bin", used), ("never touched one", unused)):
+        g = rollup["used"] if group is used else rollup["unused"]
+        print(f"{label:<28} {len(group):>8} {g['mean_prompt_side_tokens']:>12,} "
+              f"{g['mean_billed_total_tokens']:>13,} {g['mean_tool_calls']:>7} "
+              f"{g['mean_scripts_derived']:>8} {g['mean_scripts_read']:>6}")
+    print("  scripts = written by that session (re-derived); read = a script it opened but did not "
+          "write (reused). An indexed bin run or edited counts as neither.")
+    if used and unused:
+        saved = rollup["unused"]["mean_prompt_side_tokens"] - rollup["used"]["mean_prompt_side_tokens"]
+        print(f"mean prompt-side gap (unused - used): {saved:+,.1f} tokens per session — a savings claim "
+              "needs the sessions to be the SAME task, same model, same variant: read those columns above, "
+              "or measure the pairs with `opencode-sleep-bridge --tokens`")
+    return 0
+
+
 # --------------------------------------------------------------------------- recover
 
 
@@ -1511,6 +1762,16 @@ def main() -> int:
                    help="command-line model: candidates arrive as JSON on stdin; its what/when lines"
                         " are shown as suggestions, never applied")
     p.set_defaults(func=cmd_seed)
+
+    p = sub.add_parser("cost")
+    p.add_argument("--db", default="", help="v2 session DB; default probes ~/.local/share/opencode/opencode.db")
+    p.add_argument("--session", action="append",
+                   help="session id(s): repeat or comma-separate. Without it the --limit most recent are used")
+    p.add_argument("--dir", default="", help="only sessions whose directory starts with this")
+    p.add_argument("--since", type=int, default=0, help="epoch ms: ignore sessions created before this")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_cost)
 
     p = sub.add_parser("pending")
     p.add_argument("op", nargs="?", default="show")
