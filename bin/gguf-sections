@@ -25,10 +25,22 @@ PATH; one copy of the file, edited in the lane.
                                            at: data_start + offset)
   gguf-sections --same-tensors A B [SUBSTR …]  which tensors are byte-identical between two
                                            files whose layouts DIFFER — two quants of one
-                                           model, a re-export, a before/after an in-place edit
+                                           model, a re-export, a before/after an in-place edit.
+                                           A differing tensor prints the ABSOLUTE @file byte of
+                                           its first difference in each file, and the two byte
+                                           values there
   gguf-sections --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
+  gguf-sections --block-sizes FILE|DIR|URL [SUBSTR …]  quant block geometry: per dtype the
+                                           elements, the payload room, the bytes per element the
+                                           file's own spans prove, and — where llama.cpp source
+                                           is on this box — the elements per block and the block's
+                                           byte size, read from ggml.c's type_traits table and
+                                           ggml-common.h's static_asserts. Where every tensor
+                                           fits, the account closes tensor by tensor: predicted
+                                           packed blocks + alignment padding = the payload region.
+                                           A tensor the geometry cannot explain is named
   gguf-sections --sha FILE|DIR [FILE|DIR …] sha256 over exactly the tensor payload region
                                           (a URL answers with the hub's WHOLE-FILE digest instead
                                           and says so: the payload was never fetched)
@@ -40,8 +52,9 @@ PATH; one copy of the file, edited in the lane.
                                            nothing else — a GGUF keeps its whole anatomy in one
                                            contiguous prefix, so a 19 MB file is accounted from
                                            ~730 KB and a 120 GB one from a couple of MB. Works in
-                                           the report, --keys, --tensors, --groups, --json and
-                                           --compare. Hugging Face publishes a whole-file sha256
+                                           the report, --keys, --tensors, --groups, --block-sizes,
+                                           --json and --compare. Hugging Face publishes a
+                                           whole-file sha256
                                            on a HEAD, so --compare can prove a local file and a
                                            remote one byte-identical without transferring either
                                            payload; where a payload was deliberately not fetched
@@ -90,14 +103,32 @@ Payload sizes, honestly
 -----------------------
 Flat types have exact per-element sizes (F32 4, F16 2, BF16 2, F64 8, I8 1, I16 2, I32 4,
 I64 8) — for those the account is fully closed: payload region = sum of tensor sizes +
-alignment padding, and `size - accounted = 0` proves it. Quantized types store blocks
-(Q4_0 = 32 elements in 18 bytes, IQ4_XS has its own geometry, …) and those struct sizes
-live in llama.cpp's ggml-common.h, not in the GGUF, so they are deliberately NOT
-hardcoded here where they would silently rot. For a file with quantized tensors this tool
-reports the payload region and each tensor's aligned span, labels the quantized sizes
-`unknown`, and closes the account at region level instead. A warning fires when a flat
-tensor's implied size is *bigger* than the room the file gives it — that is a real layout
-breakage, not padding.
+alignment padding, and `size - accounted = 0` proves it. Quantized types store blocks, and a
+GGUF does not carry the block size: it stores a dtype NUMBER, and the geometry behind that
+number lives in llama.cpp's source. So --block-sizes measures and cross-checks instead of
+assuming —
+
+  * measured: a tensor's span is its packed blocks plus the 0…alignment-1 bytes of pad before
+    the next tensor, so packed lies in (span - alignment, span]. Dividing by the element count
+    bounds the dtype's bytes per element; across a real model's tensors that bound collapses
+    to an exact fraction (measured 2026-12-05: 41/128 for IQ2_S, 49/128 for IQ3_XXS, 105/128
+    for Q6_K, 3/4 for Q5_1 — each exactly what llama.cpp's own numbers produce).
+  * from the source, on this box, at run time: ggml.c's `type_traits[]` pairs each dtype with
+    its elements per block (`QK4_0`) and its block struct, and ggml-common.h states that
+    struct's byte size in the line the compiler checks (`static_assert(sizeof(block_q4_0) ==
+    sizeof(ggml_half) + QK4_0 / 2)`). Nothing is downloaded, vendored, or hardcoded here,
+    because a block size typed into this file is a snapshot that rots the day llama.cpp adds a
+    quant — Q1_0, Q2_0, MXFP4 and NVFP4 all arrived that way. LLAMA_CPP_DIR=… or
+    GGUF_SECTIONS_GGML_SRC=… names the tree to read.
+  * where the two agree, the account closes tensor by tensor, not just at region level:
+    predicted packed blocks + alignment padding = the payload region, and a tensor the
+    geometry cannot explain is named with its numbers. Where llama.cpp is not on the box, the
+    mode prints the measured bytes per element and the candidate geometries those bytes allow,
+    and refuses to invent an elements-per-block: byte counts cannot separate 18 B per 32
+    elements from 36 B per 64, because such a file is byte-identical.
+
+A warning fires when a flat tensor's implied size is *bigger* than the room the file gives it
+— that is a real layout breakage, not padding.
  Both formats declare offsets relative to the start of their own data region, so a tensor's
  absolute byte is `data_start + offset`. That is what --tensors prints as `@file`, and what
  --same-tensors seeks: two quants of one model start their payloads at different bytes, and
@@ -133,6 +164,7 @@ import struct
 import sys
 import urllib.error
 import urllib.request
+from fractions import Fraction
 
 # Fallback snapshot of enum ggml_type (llama.cpp ggml/include/ggml.h, read 2026-11-29,
 # GGML_TYPE_COUNT = 44). Used only when ggml.h cannot be found.
@@ -182,7 +214,8 @@ def ggml_h_candidates():
 def parse_ggml_enum(path: str):
     """{int: name} from `enum ggml_type {…}` in one header; {} when it has no such enum."""
     try:
-        text = open(path, "r", errors="replace").read()
+        with open(path, "r", errors="replace") as fh:
+            text = fh.read()
     except OSError:
         return {}
     m = re.search(r"enum\s+ggml_type\s*\{(.*?)\n\s*\};", text, re.S)
@@ -237,6 +270,195 @@ DTYPE_NAME, DTYPE_SOURCE = load_ggml_types()
 # numbering the enum actually uses.
 FLAT_BYTES = {"F32": 4, "F16": 2, "BF16": 2, "F64": 8,
               "I8": 1, "I16": 2, "I32": 4, "I64": 8}
+
+# --------------------------------------------------------------------- block geometry source
+#
+# A quantized type's cost is a struct size, and llama.cpp states it twice in its own source:
+# ggml.c's `type_traits[]` table pairs each dtype with its elements per block and its block
+# struct, and ggml-common.h gives that struct's byte size in the line the compiler checks —
+#
+#     #define QK4_0 32
+#     static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0 / 2, "…");
+#     [GGML_TYPE_Q4_0] = { .blck_size = QK4_0, .type_size = sizeof(block_q4_0), … }
+#
+# `--block-sizes` reads those two files at run time, from the same bounded search ggml.h
+# already uses, because a block size typed into this bin is a snapshot that rots the day
+# llama.cpp adds a quant. Nothing is downloaded or vendored: a box with no llama.cpp simply
+# gets the half of the answer a GGUF can prove by itself (bytes per element), and the mode
+# says which half is missing. GGML_TYPE_SNAPSHOT above stays the labelled fallback for names.
+#
+# The C widths below are the ones those static_asserts compile against on any machine this
+# tool runs on. A type not in the map makes its expression unresolvable, which prints as
+# unresolvable rather than being counted as 0 bytes.
+SCALAR_BYTES = {"ggml_half": 2, "ggml_fp16_t": 2, "char": 1, "bool": 1,
+                "int8_t": 1, "uint8_t": 1, "int16_t": 2, "uint16_t": 2,
+                "int32_t": 4, "uint32_t": 4, "int64_t": 8, "uint64_t": 8,
+                "float": 4, "double": 8}
+
+# Element counts a block geometry could plausibly have. Powers of two: every block size
+# llama.cpp has ever shipped is 32 or 256 (QK_* / QK_K), and the list exists so the measured
+# fallback can say WHICH geometries the file's bytes allow rather than naming none.
+CAND_ELEMS = tuple(1 << k for k in range(0, 13))          # 1 … 4096
+
+
+def ggml_src_dirs():
+    """(explicit, searched) directories that could hold a ggml.c + ggml-common.h pair.
+
+    `explicit` is honoured as written and searched in order — GGUF_SECTIONS_GGML_SRC (a dir or
+    the path of either source file) and LLAMA_CPP_DIR, then the src dir of the tree whose
+    ggml.h this process already chose, so the dtype names and the block sizes a report prints
+    come from one llama.cpp rather than two. `searched` is the same bounded $HOME walk as
+    ggml_h_candidates(), and among those the pair resolving the MOST dtypes wins for the same
+    reason: a stale checkout must not be the one that answers.
+    """
+    explicit, searched = [], []
+    for env in ("GGUF_SECTIONS_GGML_SRC", "LLAMA_CPP_DIR"):
+        p = os.environ.get(env)
+        if not p:
+            continue
+        if os.path.isfile(p):
+            p = os.path.dirname(p)
+        for sub in ("", "ggml/src", "src", "build/ggml/src", "build/src"):
+            explicit.append(os.path.normpath(os.path.join(p, sub)))
+    if DTYPE_SOURCE:
+        inc = os.path.dirname(DTYPE_SOURCE)
+        for root in (os.path.dirname(inc), inc):
+            explicit += [os.path.join(root, "src"), os.path.join(root, "ggml/src"), root]
+    home = os.path.expanduser("~")
+    for pat in (f"{home}/*/llama.cpp*/ggml/src", f"{home}/*/llama.cpp*/src",
+                f"{home}/*/llama.cpp*/build*/ggml/src", f"{home}/*/llama.cpp*/build*/src"):
+        searched += sorted(glob.glob(pat))
+    return explicit, searched[:CANDIDATE_CAP]
+
+
+def parse_c_defines(text):
+    """{NAME: expression} from `#define NAME <body>`, bodies kept as text so one can name another
+    (ggml-common.h really does write `#define IQ3S_N_SCALE QK_K/64`). Bodies with casts or
+    commas are not integer expressions and are dropped."""
+    out = {}
+    for m in re.finditer(r"^\s*#define\s+([A-Za-z_]\w*)\s+([^\n]*)$", text, re.M):
+        body = m.group(2).split("//")[0].strip()
+        if body and re.fullmatch(r"[0-9A-Za-z_()\s/*+-]+", body):
+            out.setdefault(m.group(1), body)
+    return out
+
+
+def c_eval(expr, values):
+    """Evaluate one C integer expression over `values`; None when a name or a sizeof is unknown.
+
+    `sizeof(x)` resolves through SCALAR_BYTES (a C type) or through `values` (a block struct
+    whose byte size came from this same file's static_assert). Integer division is preserved:
+    llama.cpp writes QK_K/16 meaning floor division, which is what a block size is.
+    """
+    def sizeof(m):
+        t = m.group(1)
+        if t in SCALAR_BYTES:
+            return str(SCALAR_BYTES[t])
+        if t in values:
+            return str(values[t])
+        raise NameError(t)
+    try:
+        e = re.sub(r"sizeof\(\s*(\w+)\s*\)", sizeof, expr)
+        return int(eval(e.replace("/", "//"), {"__builtins__": {}}, values))
+    except (NameError, SyntaxError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def resolve_c_defines(defs):
+    """Resolve #define bodies in dependency order: QK_K first, then IQ3S_N_SCALE = QK_K/64.
+    Whatever cannot be resolved stays absent, which c_eval reports rather than guesses."""
+    values, pending = {}, dict(defs)
+    while True:
+        progressed = False
+        for name in list(pending):
+            v = c_eval(pending[name], values)
+            if v is not None:
+                values[name] = v
+                del pending[name]
+                progressed = True
+        if not progressed:
+            return values
+
+
+def parse_block_asserts(text, values):
+    """{block_q4_0: 18, …} from ggml-common.h's own `static_assert(sizeof(block_…) == …)`.
+
+    This is llama.cpp asserting its own block size, in the file its compiler checks: 30 of
+    them in a 2026-11 tree. A block struct with no assert is simply absent from this map, and
+    the dtype using it prints as unresolvable instead of getting a guessed number.
+    """
+    out = {}
+    for m in re.finditer(r"static_assert\(\s*sizeof\(\s*(block_\w+)\s*\)\s*==\s*([^,]+?)\s*,", text):
+        v = c_eval(m.group(2), values)
+        if v is not None and v > 0:
+            out[m.group(1)] = v
+    return out
+
+
+def parse_type_traits(text, values, asserts):
+    """ggml.c's `type_traits[GGML_TYPE_COUNT]` -> {dtype name: (elements per block, block bytes)}.
+
+    The table is one entry per enum value: `.blck_size = QK4_0` and `.type_size =
+    sizeof(block_q4_0)`, so the elements come from the #defines and the bytes come from the
+    assert on that struct. A dtype in the file that is not in this table is a new quant (or a
+    different llama.cpp), and that is reported as such: geometry for it is then only what the
+    file's own byte counts prove.
+    """
+    i = text.find("type_traits[GGML_TYPE_COUNT]")
+    if i < 0:
+        return {}
+    body = text[i:]
+    end = body.find("\n};")
+    if end > 0:
+        body = body[:end]
+    parts = re.split(r"\[GGML_TYPE_(\w+)\]\s*=\s*\{", body)
+    out = {}
+    for j in range(1, len(parts), 2):
+        name, chunk = parts[j], parts[j + 1]
+        if name == "COUNT":
+            continue
+        blck = re.search(r"\.blck_size\s*=\s*([^,\n]+)", chunk)
+        size = re.search(r"\.type_size\s*=\s*([^,\n]+)", chunk)
+        elems = c_eval(blck.group(1), values) if blck else None
+        block = c_eval(size.group(1), dict(values, **asserts)) if size else None
+        out[name] = (elems or None, block or None)
+    return out
+
+
+def read_geometry_pair(d):
+    """(geometry, note) for one directory holding ggml.c + ggml-common.h; (None, None) if not a pair."""
+    c, h = os.path.join(d, "ggml.c"), os.path.join(d, "ggml-common.h")
+    if not (os.path.isfile(c) and os.path.isfile(h)):
+        return None, None
+    try:
+        with open(c, "r", errors="replace") as fh:
+            ct = fh.read()
+        with open(h, "r", errors="replace") as fh:
+            ht = fh.read()
+    except OSError:
+        return None, None
+    values = resolve_c_defines(parse_c_defines(ht))
+    traits = parse_type_traits(ct, values, parse_block_asserts(ht, values))
+    good = {k: v for k, v in traits.items() if v[0] and v[1]}
+    return (good or None), (d if good else None)
+
+
+def load_block_geometry():
+    """{dtype name: (elements per block, block bytes)} read from llama.cpp's source, plus provenance."""
+    explicit, searched = ggml_src_dirs()
+    for d in explicit:                       # an override means the caller named this tree
+        geom, note = read_geometry_pair(d)
+        if geom:
+            return geom, note
+    best, best_note = {}, None
+    for d in searched:
+        geom, note = read_geometry_pair(d)
+        if geom and len(geom) > len(best):
+            best, best_note = geom, note
+    return best, best_note
+
+
+BLOCK_GEOMETRY, BLOCK_SOURCE = load_block_geometry()
 
 # GGUF is a container, not a kind of file. `general.architecture` says which llama.cpp loader
 # reads it, and some values are not weight files at all: a control vector is a per-layer F32
@@ -1156,11 +1378,14 @@ def compare(pa, pb):
 
 
 def compare_tensor_bytes(pa, at, pb, bt, span):
-    """(identical, byte index of the first difference) for one shared tensor, read in place.
+    """(identical, byte index of the first difference, A's byte there, B's byte there) for one
+    shared tensor, read in place.
 
     2 MiB chunks: two 25 GiB models are compared by streaming, never by loading. The index
     is what makes a diff actionable — "first difference at byte 0" is a different tensor,
-    "at byte 4,194,304" is the same tensor with one edited block.
+    "at byte 4,194,304" is the same tensor with one edited block. The two byte values turn
+    "the tensors differ" into "at this address, this file says 0x3c and that one says 0x30",
+    which is the difference an edit or a hex dump can act on.
     """
     fa, fb = open(pa, "rb", buffering=0), open(pb, "rb", buffering=0)
     try:
@@ -1173,10 +1398,11 @@ def compare_tensor_bytes(pa, at, pb, bt, span):
             if x != y or len(x) != len(y):
                 for j in range(min(len(x), len(y))):
                     if x[j] != y[j]:
-                        return False, pos + j
-                return False, pos + min(len(x), len(y))
+                        return False, pos + j, x[j], y[j]
+                end = pos + min(len(x), len(y))     # one file ends inside this tensor
+                return False, end, None, None
             pos += n
-        return True, None
+        return True, None, None, None
     finally:
         fa.close()
         fb.close()
@@ -1221,11 +1447,11 @@ def shared_tensors(pa, pb, subs):
         if at + ta["span"] > a["size"] or bt + tb["span"] > b["size"]:
             past_end.append(name)          # the table lies about this tensor: do not read it
             continue
-        ok, where = compare_tensor_bytes(pa, at, pb, bt, ta["span"])
-        (same if ok else diff).append((name, ta, where))
+        ok, where, ba, bb = compare_tensor_bytes(pa, at, pb, bt, ta["span"])
+        (same if ok else diff).append((name, ta, tb, where, ba, bb))
 
-    same_b = sum(ta["span"] for name, ta, _ in same)
-    diff_b = sum(ta["span"] for name, ta, _ in diff)
+    same_b = sum(ta["span"] for name, ta, _tb, _w, _ba, _bb in same)
+    diff_b = sum(ta["span"] for name, ta, _tb, _w, _ba, _bb in diff)
     print("comparing shared tensors, byte for byte")
     print(f"  A {pa}  ({a['n_tensors']} tensors, payload at {a['data_start']:,}, {human(a['size'])})")
     print(f"  B {pb}  ({b['n_tensors']} tensors, payload at {b['data_start']:,}, {human(b['size'])})")
@@ -1241,9 +1467,15 @@ def shared_tensors(pa, pb, subs):
 
     if diff:
         print("\n  -- differing --")
-        for name, ta, where in diff[:20]:
+        for name, ta, tb, where, ba, bb in diff[:20]:
+            absa = a["data_start"] + ta["offset"] + where
+            absb = b["data_start"] + tb["offset"] + where
+            bytes_txt = (f"   A byte 0x{ba:02x} vs B byte 0x{bb:02x}"
+                         if ba is not None and bb is not None
+                         else "   (one file ends inside this tensor)")
             print(f"    {name:50} {ta['dtype_name']:8} {ta['span']:>13,} B   "
-                  f"first difference at byte {where:,}")
+                  f"first difference at tensor byte {where:,}  ->  "
+                  f"@A {absa:,} (0x{absa:x})  @B {absb:,} (0x{absb:x}){bytes_txt}")
         if len(diff) > 20:
             print(f"    … and {len(diff) - 20} more")
     if mismatch:
@@ -1266,7 +1498,7 @@ def shared_tensors(pa, pb, subs):
             print(f"    … and {len(only_b) - 10} more B-only")
     if same:
         roll = {}
-        for name, ta, _ in same:
+        for name, ta, _tb, _w, _ba, _bb in same:
             r = roll.setdefault(ta["dtype_name"], [0, 0])
             r[0] += 1
             r[1] += ta["span"]
@@ -1309,6 +1541,271 @@ def tensors(d, subs):
         at = "-" if d.get("dir") else d["data_start"] + i["offset"]
         print(f"  {name:50} {dims:20} {i['dtype_name']:8} {i['n_elems']:>10} "
               f"{i['offset']:>12} {size:>12} {i['span']:>12} {at:>13}")
+
+
+def flat_bytes_for(d, dt):
+    """Exact per-element bytes for a dtype that stores no blocks, or None when this format has
+    no such width for that name.
+
+    GGUF names go through FLAT_BYTES; a safetensors header spells its dtypes its own way (BOOL,
+    U8, F8_E4M3), and safetensors has no quantized dtype at all, so every width it can name is
+    flat and comes from ST_DTYPES.
+    """
+    v = FLAT_BYTES.get(dt)
+    if v is None and str(d.get("format", "")).startswith("safetensors"):
+        v = ST_DTYPES.get(dt)
+    return v
+
+
+def dtype_samples(d, subs):
+    """(dtype name -> [(elements, span), …]) over the tensors one account reports.
+
+    span is the room the file actually gives the tensor (the gap to the next aligned start, or
+    to EOF for the last one), which is the only quantity a GGUF states for a quantized tensor:
+    its packed byte count is arithmetic llama.cpp does at load time, from a block size the GGUF
+    does not carry. So the span is what a measurement here can read, and the block size is what
+    it can be solved for.
+    """
+    out = {}
+    for name in d["tensor_order"]:
+        if subs and not any(s.lower() in name.lower() for s in subs):
+            continue
+        i = d["tensor_info"][name]
+        out.setdefault(i["dtype_name"], []).append((i["n_elems"], i["span"]))
+    return out
+
+
+def span_bounds(samples, align):
+    """(lo, hi) Fractions bounding this dtype's bytes per element, over every tensor of it.
+
+    A tensor's span is its packed blocks plus the alignment pad before the next tensor, and that
+    pad is 0 … alignment-1 bytes. So packed is in (span - alignment, span], and dividing by the
+    element count gives an interval per tensor; the dtype's interval is their intersection. On a
+    file with a few large tensors it collapses to a few parts in 10^9 — narrow enough that the
+    exact fraction is determined, and it is what a block size has to reproduce.
+    """
+    lo, hi = Fraction(0), None
+    for ne, span in samples:
+        hi = Fraction(span, ne) if hi is None else min(hi, Fraction(span, ne))
+        lo = max(lo, Fraction(span - align + 1, ne))
+    return lo, hi
+
+
+def fit_geometry(samples, align, elems):
+    """(block_lo, block_hi) integer block sizes at `elems` elements per block that explain
+    every span, or None when no block size at that element count fits the file."""
+    lo, hi = 1, 1 << 62
+    for ne, span in samples:
+        blocks = -(-ne // elems)
+        lo = max(lo, (span - align) // blocks + 1)      # packed > span - alignment
+        hi = min(hi, span // blocks)                    # packed <= span
+        if lo > hi:
+            return None
+    return lo, hi
+
+
+def check_geometry(samples, align, elems, block):
+    """(fits, misfits, predicted bytes, padding bytes, worst single padding, an example misfit)
+    for one geometry against every tensor's span. `predicted + padding == the spans measured`."""
+    fits = misfits = predicted = padding = worst = 0
+    example = None
+    for ne, span in samples:
+        p = -(-ne // elems) * block
+        predicted += p
+        if p <= span < p + align:
+            fits += 1
+            padding += span - p
+            worst = max(worst, span - p)
+        else:
+            misfits += 1
+            example = example or (ne, span, p)
+    return fits, misfits, predicted, padding, worst, example
+
+
+def block_sizes(d, subs):
+    """Quant block geometry, and how much of it a weight file can prove by itself.
+
+    Three columns come from three different places, and the mode says which is which:
+    the spans are the file's; the bytes per element come out of the spans; the elements per
+    block and the block's byte size come from llama.cpp's source read on this box (see
+    load_block_geometry). Where the two agree, the mode closes the account that the plain
+    report can only close at region level: predicted packed bytes + alignment padding equals
+    the payload region, tensor by tensor. Where llama.cpp is not on the box, the block count is
+    reported as what it is — unobservable from byte counts, because 18 B per 32 elements and
+    36 B per 64 elements produce identical files — and the candidate geometries the file does
+    allow are listed instead of a number invented for it.
+    """
+    align = d.get("align") or 32
+    samples = dtype_samples(d, subs)
+    shown = sum(len(v) for v in samples.values())
+    print(f"{d['path']}  ({shown} tensors, {len(samples)} dtypes, alignment {align})")
+    if BLOCK_SOURCE:
+        print(f"  block sizes read from llama.cpp source at {BLOCK_SOURCE} "
+              f"(ggml.c type_traits + ggml-common.h static_asserts); spans read from this file")
+    else:
+        print("  no llama.cpp source on this box: block sizes are not available here, only what "
+              "this file's own byte counts prove (LLAMA_CPP_DIR=… or GGUF_SECTIONS_GGML_SRC=… names one)")
+    if d.get("remote"):
+        print(f"  spans come from the {d['remote']['fetched']:,} B of {d['remote']['total']:,} B "
+              "this read fetched; the tensor table declares them, so no payload was needed")
+    if str(d.get("format", "")).startswith("safetensors"):
+        print("  safetensors declares no quantized dtype: every width below is a flat one the "
+              "header states, so no block geometry is involved and nothing needs llama.cpp")
+    if subs:
+        print(f"  filter: {' '.join(subs)}")
+
+    print(f"\n  {'dtype':9} {'tensors':>8} {'elements':>16} {'payload room':>16} "
+          f"{'B per element':>15} {'elems/block':>11} {'block B':>9}  source")
+    total_pred = total_pad = total_room = sized_room = worst_pad = 0
+    n_flat = n_quant = unknown = n_tested = n_fit = 0
+    problems = []
+    for dt in sorted(samples, key=lambda k: -sum(s for _, s in samples[k])):
+        s = samples[dt]
+        ne = sum(x for x, _ in s)
+        room = sum(y for _, y in s)
+        total_room += room
+        flat = flat_bytes_for(d, dt)
+        geo = BLOCK_GEOMETRY.get(dt)
+        if flat is not None:
+            n_flat += 1
+            exact = Fraction(flat, 1)
+            pred = ne * flat
+            total_pred += pred
+            total_pad += room - pred
+            sized_room += room
+            n_tested += len(s)
+            n_fit += sum(1 for x, sp in s if x * flat <= sp < x * flat + align)
+            print(f"  {dt:9} {len(s):>8} {ne:>16,} {room:>16,} {float(exact):>15.6f} "
+                  f"{1:>11} {flat:>9}  flat type: exact, no blocks")
+            continue
+        n_quant += 1
+        lo, hi = span_bounds(s, align)
+        if geo:
+            e, b = geo
+            fits, bad, pred, pad, worst, example = check_geometry(s, align, e, b)
+            total_pred += pred
+            total_pad += pad
+            sized_room += room
+            worst_pad = max(worst_pad, worst)
+            n_tested += len(s)
+            n_fit += fits
+            exact = Fraction(b, e)
+            col = f"{float(exact):>15.6f}"
+            if not (lo <= exact <= hi):
+                problems.append(f"{dt}: llama.cpp says {b} B per {e} elements "
+                                f"({float(exact):.6f} B/elem) but this file's spans say "
+                                f"{float(lo):.6f}-{float(hi):.6f}")
+            print(f"  {dt:9} {len(s):>8} {ne:>16,} {room:>16,} {col} {e:>11} {b:>9}  "
+                  f"file's spans + llama.cpp ({BLOCK_SOURCE})")
+            if bad:
+                ne0, sp0, p0 = example
+                problems.append(f"{dt}: {bad} of {len(s)} tensor(s) do not fit "
+                                f"{e} elems / {b} B (example: {ne0:,} elems given {sp0:,} B, "
+                                f"geometry wants {p0:,} B)")
+        else:
+            unknown += 1
+            cands = []
+            for e in CAND_ELEMS:
+                fr = fit_geometry(s, align, e)
+                if fr:
+                    cands.append((e, fr))
+            print(f"  {dt:9} {len(s):>8} {ne:>16,} {room:>16,} "
+                  f"{float(lo):>8.6f}-{float(hi):>6.6f}  {'—':>11} {'—':>9}  NOT RESOLVED here")
+            if cands:
+                txt = ", ".join(f"{e} elems/{b_lo} B" + (f"-{b_hi} B" if b_hi > b_lo else "")
+                                for e, (b_lo, b_hi) in cands[:6])
+                more = f", … ({len(cands)} in all)" if len(cands) > 6 else ""
+                print(f"          {dt}: this file proves {float(lo):.6f}-{float(hi):.6f} B per "
+                      f"element, which the geometries {txt}{more} all allow. A GGUF carries no "
+                      f"block size, so which of them the file used is not in its bytes")
+            else:
+                problems.append(f"{dt}: no block geometry at any power-of-two element count "
+                                f"explains these spans ({float(lo):.6f}-{float(hi):.6f} B/elem)")
+
+    print(f"\n  {'payload room, every tensor shown':39} {total_room:>16,} B")
+    print(f"  {'payload room, dtypes this box can size':39} {sized_room:>16,} B")
+    print(f"  {'predicted packed blocks':39} {total_pred:>16,} B")
+    print(f"  {'alignment padding (room minus predicted)':39} {total_pad:>16,} B")
+    if n_quant:
+        ok = total_pred + total_pad == sized_room
+        left = (f"; {unknown} dtype(s) this box cannot size are left out of that sum"
+                if unknown else "")
+        print(f"\n  {n_flat} flat + {n_quant} quantized dtype(s): over every dtype this box can "
+              f"size the account {'closes' if ok else 'does NOT close'} — {total_pred:,} B of "
+              f"packed blocks + {total_pad:,} B of alignment padding = {sized_room:,} B of "
+              f"payload region{left}")
+        if worst_pad:
+            print(f"  the largest single-tensor pad is {worst_pad} B, inside the 0…{align - 1} B "
+                  f"the {align}-byte alignment allows — which is what makes a geometry a test "
+                  f"rather than a fit: it has to land inside a window narrower than the padding")
+    if problems:
+        print("\n  -- the file and the source do not agree --")
+        for p in problems:
+            print(f"    {p}")
+    if unknown:
+        names = ", ".join(sorted(dt for dt in samples
+                                 if flat_bytes_for(d, dt) is None and dt not in BLOCK_GEOMETRY))
+        print(f"\n  {unknown} dtype(s) above have no block size on this box: {names}. Their "
+              "bytes per element are measured from the file; their elements per block are not, "
+              "because byte counts cannot separate 18 B per 32 elements from 36 B per 64. "
+              "No number is invented for them here.")
+
+
+def block_geometry(d):
+    """The account --block-sizes prints, as data for a script: per dtype the bytes per element
+    the file's own spans prove, the geometry this box can read from llama.cpp if it can, and
+    whether the two agree."""
+    align = d.get("align") or 32
+    out = {"align": align,
+           "geometry_source": BLOCK_SOURCE,
+           "dtypes": {},
+           "totals": {}}
+    total_pred = total_pad = total_room = sized_room = 0
+    unresolved = []
+    for dt, s in dtype_samples(d, []).items():
+        ne = sum(x for x, _ in s)
+        room = sum(y for _, y in s)
+        total_room += room
+        row = {"tensors": len(s), "elements": ne, "payload_room": room}
+        flat = flat_bytes_for(d, dt)
+        geo = BLOCK_GEOMETRY.get(dt)
+        if flat is not None:
+            row.update(flat=True, bytes_per_element=str(flat),
+                       predicted=ne * flat, padding=room - ne * flat)
+            total_pred += ne * flat
+            total_pad += room - ne * flat
+            sized_room += room
+        elif geo:
+            e, b = geo
+            lo, hi = span_bounds(s, align)
+            fits, bad, pred, pad, worst, example = check_geometry(s, align, e, b)
+            row.update(flat=False, elems_per_block=e, block_bytes=b,
+                       bytes_per_element=str(Fraction(b, e)),
+                       measured_bytes_per_element=[str(lo), str(hi)],
+                       tensors_matching=fits, tensors_mismatching=bad,
+                       predicted=pred, padding=pad, largest_padding=worst)
+            if bad:
+                row["mismatch_example"] = dict(elements=example[0], payload_room=example[1],
+                                               geometry_wants=example[2])
+            total_pred += pred
+            total_pad += pad
+            sized_room += room
+        else:
+            cands = [(e, fr) for e in CAND_ELEMS if (fr := fit_geometry(s, align, e))]
+            lo, hi = span_bounds(s, align)
+            row.update(flat=False, elems_per_block=None, block_bytes=None,
+                       measured_bytes_per_element=[str(lo), str(hi)],
+                       candidate_geometries=[dict(elems_per_block=e, block_bytes=fr[0])
+                                             for e, fr in cands],
+                       note="elements per block is not observable from byte counts: 18 B per 32 "
+                            "elements and 36 B per 64 elements produce identical files")
+            unresolved.append(dt)
+        out["dtypes"][dt] = row
+    out["totals"] = dict(payload_room=total_room, sized_payload_room=sized_room,
+                         predicted_packed_blocks=total_pred, alignment_padding=total_pad,
+                         account_closes=bool(total_pred + total_pad == sized_room),
+                         unresolved_dtypes=unresolved)
+    return out
 
 
 def group_key(name):
@@ -1402,7 +1899,8 @@ def groups(d, subs):
 
 USAGE = ("usage: gguf-sections FILE|DIR|URL… | --compare A B | --same-tensors A B [SUBSTR…] | "
          "--keys FILE|DIR|URL [SUBSTR…] | --tensors FILE|DIR|URL [SUBSTR…] | "
-         "--groups FILE|DIR|URL [SUBSTR…] | --sha FILE|DIR… (a URL gives the hub's whole-file "
+         "--groups FILE|DIR|URL [SUBSTR…] | --block-sizes FILE|DIR|URL [SUBSTR…] | "
+         "--sha FILE|DIR… (a URL gives the hub's whole-file "
          "digest, not a payload hash) | --json FILE|DIR|URL")
 
 
@@ -1426,6 +1924,10 @@ def main():
                              "layout questions for a remote file, and equal whole-file digests "
                              "prove identity; for a byte-level diff, download the remote side first")
         shared_tensors(args[0], args[1], args[2:])
+    elif mode == "--block-sizes":
+        if not args:
+            raise SystemExit("usage: gguf-sections --block-sizes FILE|DIR|URL [SUBSTR …]")
+        block_sizes(parse(args[0]), args[1:])
     elif mode in ("--keys", "--tensors", "--groups"):
         if not args:
             raise SystemExit(f"usage: gguf-sections {mode} FILE|DIR [SUBSTR …]")
@@ -1459,6 +1961,7 @@ def main():
                                  f"or pass --with-tensors)"
         out["accounted"] = accounted(d)
         out["dtype_source"] = DTYPE_SOURCE
+        out["block_geometry"] = block_geometry(d)
         print(json.dumps(out, indent=2, default=str))
     elif mode == "--sha":
         if not args:

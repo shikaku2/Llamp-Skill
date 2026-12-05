@@ -48,7 +48,9 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
 
   9. --same-tensors on a synthesized GGUF pair: the four cases a cross-quant comparison has
      (identical / differing-with-position / same name at another dims-dtype-room / one-sided),
-     and a checkpoint dir refused
+     a checkpoint dir refused, and the differing tensor's first difference printed as the ABSOLUTE
+     @file byte in EACH file — cross-checked against the @file --tensors prints for that same
+     tensor, because two files whose headers differ hold the same tensor at different bytes
   10. the ggml.h search picks the FRESHEST header even when stale checkouts outnumber it — the
      regression probe for the per-pattern candidate cap that dropped a box's live llama.cpp
      tree and printed Q2_0 as a bare `type42`
@@ -64,10 +66,20 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
      False from bytes that were never transferred. Without the flag the section prints NOT MEASURED
      and is not counted as a pass.
 
+ 13. --block-sizes on a synthesized GGUF whose quant block sizes come from a FIXTURE ggml.c +
+     ggml-common.h pair pinned with GGUF_SECTIONS_GGML_SRC, so the claim is about this repo's C
+     reader and not about whichever llama.cpp a box happens to have: the three block sizes are read
+     (Q4_0 18 B per 32 elements, Q8_0 34/32, IQ3_S 110/256 — llama.cpp's real numbers, transcribed
+     here, including a #define whose body names another); the account closes tensor by tensor on
+     exact tensors; 18 B of real padding on a padded tensor is MEASURED, not folded away; a tensor
+     the geometry cannot explain is NAMED and the account says it does NOT close; and with no
+     readable source the mode prints the bytes per element the file proves plus the candidate
+     geometries they allow, and invents no elements per block.
+
 Probes 1-3 need a real .gguf. The ladder is: an in-window file in the search roots, then the pinned
 ggml-org test model already cached and re-hashed (no socket), then that model fetched, then - only if
 the cache was empty and the fetch failed - the best local file whatever its size, flagged.
-Probes 4-11 build their own fixtures and always run. Probe 12 dials out only when opted in.
+Probes 4-11 and 13 build their own fixtures and always run. Probe 12 dials out only when opted in.
 
 Exit codes: 0 ok | 1 probe FAILED (the llamp is STALE, do not trust it) | 2 NO SAMPLE (skipped,
 loudly - a pass is never claimed for a probe that did not run).
@@ -584,12 +596,42 @@ def synth_gguf_probe(tmp: str) -> tuple:
     for want in ("identical 2 (20 B read)", "differ 1 (16 B)",
                  "same name, dims/dtype/room differ : 1",
                  "present in one file only : A 0  B 1",
-                 "first difference at byte 5"):
+                 "first difference at tensor byte 5"):
         if want not in out:
             fails.append(f"--same-tensors did not report {want!r}: {out[:300]}")
     for name, sect in (("b.w", "differing"), ("c.w", "different dims"), ("e.w", "B only")):
         if name not in out or sect not in out:
             fails.append(f"--same-tensors did not list {name} under {sect}")
+
+    # 9b. the first difference is printed as an ABSOLUTE @file byte in each file, in the same
+    #     coordinate system --tensors prints as @file. The two fixtures have different headers (B
+    #     carries a fifth tensor and a 2-D c.w), so their payloads start at different bytes: an
+    #     offset relative to each file's own data region would print the same number twice.
+    def file_at(text: str, name: str):
+        for ln in text.splitlines():
+            parts = ln.split()
+            if parts and parts[0] == name:
+                return int(parts[-1].replace(",", ""))
+        return None
+
+    at_a = file_at(run(["--tensors", a_path]).stdout, "b.w")
+    at_b = file_at(run(["--tensors", b_path]).stdout, "b.w")
+    m = re.search(r"first difference at tensor byte 5\s+->\s+@A ([\d,]+) \(0x[0-9a-f]+\)  "
+                  r"@B ([\d,]+) \(0x[0-9a-f]+\)   A byte 0x05 vs B byte 0xfa", out)
+    if not m:
+        fails.append(f"--same-tensors did not print the first difference as absolute @A/@B bytes "
+                     f"with the two byte values: {out[:400]}")
+    elif at_a is None or at_b is None:
+        fails.append("--tensors did not print an @file byte for b.w on both fixtures")
+    else:
+        abs_a, abs_b = (int(g.replace(",", "")) for g in m.groups())
+        if (abs_a, abs_b) != (at_a + 5, at_b + 5):
+            fails.append(f"--same-tensors named @A {abs_a} @B {abs_b} but --tensors puts b.w at "
+                         f"@file {at_a} / {at_b}, so the byte it names is not seekable")
+        if abs_a == abs_b:
+            fails.append(f"--same-tensors printed the SAME absolute byte ({abs_a}) for two files "
+                         "whose payloads start at different bytes: it is printing each file's own "
+                         "data-relative offset, which is not seekable in the other one")
     st_dir = os.path.join(tmp, "stpair")
     os.makedirs(st_dir)
     build_st(os.path.join(st_dir, "model.safetensors"),
@@ -659,10 +701,201 @@ def synth_gguf_probe(tmp: str) -> tuple:
     if "kind" in run([a_path]).stdout:
         fails.append("a fixture with no general.architecture grew a `kind` line out of nothing")
     notes.append("GGUF fixtures: --same-tensors classified identical/differing/mismatched/"
-                 "one-sided and located the first differing byte; five stale ggml.h copies "
-                 "plus one fresh tree still resolved dtype 42 as Q2_0")
+                 "one-sided and located the first differing byte as an absolute @file byte in "
+                 "each file (matching what --tensors prints for that tensor); five stale ggml.h "
+                 "copies plus one fresh tree still resolved dtype 42 as Q2_0")
     notes.append("plus a control-vector fixture (KV + 3 direction.* F32 tensors): accounted, "
                  "named as a control vector and not a weight file, its 3 KV keys readable")
+    return fails, notes
+
+
+# ---------------------------------------------------------------- 13. quant block geometry
+#
+# ggml.c's type_traits table and ggml-common.h's static_asserts, transcribed as a FIXTURE pair so
+# the parser is what gets probed rather than whichever llama.cpp a box happens to have. The numbers
+# below are llama.cpp's real ones (measured 2026-12-05 against a 2026-11 checkout): Q4_0 18 B per 32
+# elements, Q8_0 34 B per 32, IQ3_S 110 B per 256. `QK_N_SCALE` is there to prove the resolver
+# handles a #define whose body names another #define, which ggml-common.h really does write.
+FAKE_COMMON_H = """
+#define QK4_0 32
+#define QK8_0 32
+#define QK_K 256
+#define QK_N_SCALE QK_K/64
+typedef struct { ggml_half d; uint8_t qs[QK4_0 / 2]; } block_q4_0;
+static_assert(sizeof(block_q4_0) == sizeof(ggml_half) + QK4_0/2, "wrong q4_0 block size/padding");
+typedef struct { ggml_half d; uint8_t qs[QK8_0]; } block_q8_0;
+static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
+typedef struct { ggml_half d; uint8_t qs[13*(QK_K/32)]; uint8_t scales[QK_N_SCALE]; } block_iq3_s;
+static_assert(sizeof(block_iq3_s) == sizeof(ggml_half) + 13*(QK_K/32) + QK_N_SCALE,
+              "wrong iq3_s block size/padding");
+"""
+
+FAKE_C = """
+static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_F32] = {
+        .type_size                = sizeof(float),
+        .blck_size                = 1,
+        .is_quantized             = false,
+    },
+    [GGML_TYPE_Q4_0] = {
+        .type_size                = sizeof(block_q4_0),
+        .blck_size                = QK4_0,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_Q8_0] = {
+        .type_size                = sizeof(block_q8_0),
+        .blck_size                = QK8_0,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_IQ3_S] = {
+        .type_size                = sizeof(block_iq3_s),
+        .blck_size                = QK_K,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_COUNT] = {
+        .type_size                = 0,
+        .blck_size                = 0,
+    },
+};
+"""
+
+# name -> (dtype int, elements, room the file gives it). Room is written as the payload bytes, so a
+# fixture can hand a tensor MORE than its packed blocks (alignment padding) or LESS (a misfit).
+BLOCK_PLAN = [("a.w", 2, 128, 72),      # Q4_0:   4 blocks x 18 B, exactly full
+              ("b.w", 8, 64, 68),       # Q8_0:   2 blocks x 34 B
+              ("c.w", 21, 256, 110),    # IQ3_S:  1 block x 110 B
+              ("d.w", 0, 8, 32)]        # F32:    flat, 4 B/element
+
+
+def block_probe(tmp: str) -> tuple:
+    """Returns (fails, notes). `--block-sizes` on fixtures this probe wrote, with the geometry
+    source pinned to a fixture pair, so the claim holds on a box with no llama.cpp at all.
+
+      13. block geometry comes from the source and is then TESTED against the file: the mode reads
+          elements-per-block out of ggml.c's type_traits and the block's byte size out of
+          ggml-common.h's static_assert, and closes the account tensor by tensor — predicted packed
+          blocks + alignment padding = the payload region. A tensor the geometry cannot explain is
+          NAMED with its numbers instead of being smoothed over. Where no source is readable the
+          mode prints what the file proves (bytes per element) plus the candidate geometries those
+          bytes allow, and invents no elements-per-block.
+    """
+    fails, notes = [], []
+    src = os.path.join(tmp, "ggmlsrc", "ggml")
+    os.makedirs(os.path.join(src, "src"))
+    open(os.path.join(src, "src", "ggml.c"), "w").write(FAKE_C)
+    open(os.path.join(src, "src", "ggml-common.h"), "w").write(FAKE_COMMON_H)
+
+    env = dict(os.environ)
+    env["GGUF_SECTIONS_GGML_SRC"] = os.path.join(src, "src")
+    for k in ("GGUF_SECTIONS_GGML_H", "LLAMA_CPP_DIR"):
+        env.pop(k, None)
+
+    def sized(name, dt, ne, room):
+        # dims chosen so the element count is exact: 128 -> [4,32], 64 -> [8,8], 256 -> [4,64]
+        dims = {128: [4, 32], 64: [8, 8], 256: [4, 64], 8: [8]}[ne]
+        return (name, dims, dt, bytes(room))
+
+    def block_run(path, e=None):
+        return subprocess.run([TOOL, "--block-sizes", path], capture_output=True, text=True,
+                              timeout=240, env=e or env)
+
+    # ---- 13a. the exact file: every tensor is exactly its packed blocks, the account closes, and
+    #           the three block sizes are the fixture's (which are llama.cpp's real ones)
+    exact = os.path.join(tmp, "blocks-exact.gguf")
+    build_gguf(exact, [sized(n, dt, ne, room) for n, dt, ne, room in BLOCK_PLAN])
+    r = block_run(exact)
+    out = r.stdout + r.stderr
+    if r.returncode != 0:
+        fails.append(f"--block-sizes rc={r.returncode}: {out[:300]}")
+    else:
+        for want in ("elems/block", "block B", "the account closes"):
+            if want not in out:
+                fails.append(f"--block-sizes did not print {want!r}: {out[:400]}")
+        for dt, e, b in (("Q4_0", "32", "18"), ("Q8_0", "32", "34"), ("IQ3_S", "256", "110")):
+            row = next((ln for ln in out.splitlines() if ln.strip().startswith(dt)), "")
+            if not row or e not in row or b not in row:
+                fails.append(f"--block-sizes did not read {dt} as {e} elems / {b} B from the "
+                             f"fixture source: {row!r} (source: {env['GGUF_SECTIONS_GGML_SRC']})")
+        if os.path.join(tmp, "ggmlsrc", "ggml", "src") not in out:
+            fails.append("--block-sizes did not name which source directory it read, so a reader "
+                         "cannot tell a fixture from a stale checkout")
+        want_pred = 72 + 68 + 110 + 32          # the fixture's own packed blocks, by hand
+        m = re.search(r"predicted packed blocks\s+([\d,]+) B", out)
+        if not m or int(m.group(1).replace(",", "")) != want_pred:
+            fails.append(f"--block-sizes predicted {m.group(1) if m else 'nothing'} B of packed "
+                         f"blocks; the fixture's tensors hold {want_pred} B")
+        m = re.search(r"alignment padding \(room minus predicted\)\s+([\d,]+) B", out)
+        if not m or int(m.group(1).replace(",", "")) != 0:
+            fails.append("a file whose tensors are exactly their packed blocks reported "
+                         f"{m.group(1) if m else 'no'} B of padding")
+    r = subprocess.run([TOOL, "--json", exact], capture_output=True, text=True, timeout=240, env=env)
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        fails.append(f"--json did not parse: {r.stdout[:200]}")
+        data = {}
+    if data:
+        bg = data.get("block_geometry") or {}
+        if not bg:
+            fails.append("--json carries no block_geometry section")
+        else:
+            q4 = (bg.get("dtypes") or {}).get("Q4_0") or {}
+            if (q4.get("elems_per_block"), q4.get("block_bytes")) != (32, 18):
+                fails.append(f"--json block_geometry says {q4.get('elems_per_block')} elems / "
+                             f"{q4.get('block_bytes')} B for Q4_0, the fixture says 32 / 18")
+            if not (bg.get("totals") or {}).get("account_closes"):
+                fails.append("--json says the account does not close on a geometry-exact fixture")
+
+    # ---- 13b. padding measured, not assumed: one Q4_0 tensor given 90 B (72 packed + 18 of gap)
+    padded = os.path.join(tmp, "blocks-padded.gguf")
+    build_gguf(padded, [sized(n, dt, ne, room) for n, dt, ne, room in BLOCK_PLAN]
+               + [sized("e.w", 2, 128, 90)])
+    r = block_run(padded)
+    out = r.stdout + r.stderr
+    if "the largest single-tensor pad is 18 B" not in out:
+        fails.append("a tensor given 18 B more than its packed blocks was not reported as 18 B of "
+                     "alignment padding")
+    if "the account closes" not in out:
+        fails.append("the padded fixture did not close: predicted + measured padding must equal "
+                     "the payload region even when a tensor carries real padding")
+
+    # ---- 13c. a tensor the geometry CANNOT explain is named, and the account says so out loud
+    bad = os.path.join(tmp, "blocks-misfit.gguf")
+    build_gguf(bad, [sized("a.w", 2, 128, 70)] +
+               [sized(n, dt, ne, room) for n, dt, ne, room in BLOCK_PLAN[1:]])
+    r = block_run(bad)
+    out = r.stdout + r.stderr
+    for want in ("does NOT close", "do not fit 32 elems / 18 B", "the file and the source"):
+        if want not in out:
+            fails.append(f"a 70 B Q4_0 tensor (geometry wants 72 B) was not reported as "
+                         f"{want!r}: {out[:400]}")
+
+    # ---- 13d. no source on the box: the mode reports what the file proves and refuses to invent
+    #           an elements-per-block. HOME moves as well because the fallback search walks it.
+    empty_src = os.path.join(tmp, "no-ggml"); os.makedirs(empty_src)
+    empty_home = os.path.join(tmp, "no-home"); os.makedirs(empty_home)
+    env2 = dict(env)
+    env2["GGUF_SECTIONS_GGML_SRC"] = empty_src
+    env2["HOME"] = empty_home
+    r = block_run(exact, env2)
+    out = r.stdout + r.stderr
+    for want in ("no llama.cpp source on this box", "NOT RESOLVED here",
+                 "No number is invented for them here"):
+        if want not in out:
+            fails.append(f"with no readable ggml source --block-sizes did not print {want!r}: "
+                         f"{out[:400]}")
+    if "32 elems/18 B" in out:
+        fails.append("--block-sizes printed 32 elems/18 B for a dtype whose source it could not "
+                     "read: that number came from somewhere, and not from this file's bytes")
+    if "which the geometries" not in out:
+        fails.append("the unresolved dtype got no candidate geometries: byte counts do allow a "
+                     "short list of them, and printing it is the honest half of the answer")
+
+    notes.append("--block-sizes read Q4_0 32 elems/18 B, Q8_0 32/34 and IQ3_S 256/110 from a "
+                 "fixture ggml.c + ggml-common.h pair (a #define naming another #define "
+                 "included), closed the account on three exact tensors, measured 18 B of padding "
+                 "on a fourth, named the one tensor the geometry could not explain, and with no "
+                 "source readable printed candidates instead of inventing a block size")
     return fails, notes
 
 
@@ -798,6 +1031,7 @@ def main() -> int:
     try:
         st_fails, st_notes = st_probe(tmp)
         gg_fails, gg_notes = synth_gguf_probe(tmp)
+        blk_fails, blk_notes = block_probe(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if st_fails:
@@ -810,7 +1044,12 @@ def main() -> int:
         for f in gg_fails:
             print("  " + f)
         return 1
-    for n in st_notes + gg_notes:
+    if blk_fails:
+        print("STALE: gguf-sections block-geometry probe failed:")
+        for f in blk_fails:
+            print("  " + f)
+        return 1
+    for n in st_notes + gg_notes + blk_notes:
         print(n)
 
     found = find_sample()

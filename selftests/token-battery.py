@@ -86,14 +86,18 @@ def main() -> int:
 
         # 4. the deliberate corruption is found, in the right tensor, at the byte the writer chose
         out = run(["--same-tensors", str(Path(td) / names["a"]), str(Path(td) / names["b"])])
-        if "first difference at byte" not in out:
+        if "first difference at tensor byte" not in out:
             fails.append("--same-tensors on a one-byte diff reported no difference")
         rel = mut["absolute_offset"] - a["data_start"] - next(
             t["offset"] for t in a["table"] if t["name"] == mut["tensor"])
-        if f"first difference at byte {rel:,}" not in out:
+        if f"first difference at tensor byte {rel:,}" not in out:
             fails.append(f"--same-tensors did not report the diff at tensor-relative byte {rel:,}")
         if mut["tensor"] not in out:
             fails.append(f"--same-tensors did not name the corrupted tensor {mut['tensor']}")
+        # the line must ALSO name the absolute byte, and it must be the one this writer wrote
+        if f"@A {mut['absolute_offset']:,}" not in out:
+            fails.append(f"--same-tensors did not print @A {mut['absolute_offset']:,}, the "
+                         "absolute byte the fixture actually corrupted")
 
         # 5. the follow-up pair behaves like the task claims: same names, some identical, some not
         out = run(["--same-tensors", str(Path(td) / names["a"]), str(Path(td) / names["c"])])

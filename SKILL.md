@@ -33,7 +33,7 @@ One `### name` section, one field per line. Keep the field names exactly:
 
 ```markdown
 ### gguf-sections
-- what: byte accountant for weight files, GGUF and safetensors — section account, KV/config metadata, tensor dims+dtype+offsets, payload sha256; a URL works wherever a FILE does (read by byte ranges, never downloaded)
+- what: byte accountant for weight files, GGUF and safetensors — section account, KV/config metadata, tensor dims+dtype+offsets+absolute `@file` byte, payload sha256, per-tensor comparison across two files (`--same-tensors`), quant block geometry (`--block-sizes`); a URL works wherever a FILE does (read by byte ranges, never downloaded)
 - when: any GGUF or safetensors/HF checkpoint size or completeness question; before hand-writing ANY weight-file header parser
 - bin: bin/gguf-sections
 - env: none (stdlib only)
@@ -46,8 +46,8 @@ One `### name` section, one field per line. Keep the field names exactly:
 ## Rules that keep it honest
 
 1. **Prefer editing an entry to adding one.** A new capability is usually a new *feature of an
-   existing program* — the GGUF byte accountant gained `--keys`/`--tensors`/`--sha`; it never forked
-   into four.
+   existing program* — the GGUF byte accountant gained `--keys`/`--tensors`/`--sha`, then
+   `--same-tensors` and `--block-sizes`; it never forked into six.
 2. **Never copy a program that has a canonical home.** If that home is outside the lane, index the
    path where it lives (`bin: /abs/path`, `bin-external: true`) — the original owns the bug fixes, and
    a copy forks them. If you want the program versioned instead, MOVE its home INTO the lane: keep it

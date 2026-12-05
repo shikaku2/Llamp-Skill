@@ -217,11 +217,16 @@ Its whole lesson is in one line of the index:
 > total file size is **not** a correctness signal — it moves with model-card strings. The anchor is
 > the pair `(n_tensors, payload region)`.
 
-Four throwaway scanners were hand-written before it existed. Its `selftest` re-checks the accounting
-identities (`24 + kv + tensor-info + padding == data_start`, `data_start + payload == size`) and the
-dtype-enum lookup on a real GGUF, and on synthesized safetensors fixtures re-checks the failure modes
-a half-finished download actually produces, so a drift in the tool shows up here instead of in
-someone's wrong conclusion.
+Seven throwaway scanners were hand-written before it existed — the last three while working out
+`--block-sizes` (a GGUF header reader, a `type_traits[]` extractor, a C `static_assert` evaluator),
+which is the usual shape of the lesson: the third one needed the first two again. Its `selftest`
+re-checks the accounting identities (`24 + kv + tensor-info + padding == data_start`,
+`data_start + payload == size`) and the dtype-enum lookup on a real GGUF, on synthesized safetensors
+fixtures re-checks the failure modes a half-finished download actually produces, and on synthesized
+GGUFs re-checks the two comparison modes — `--same-tensors` naming a difference at the absolute
+`@file` byte of each file, and `--block-sizes` reading block geometry from a fixture `ggml.c` +
+`ggml-common.h` pair and then testing it against the file's own spans. So a drift in the tool shows
+up here instead of in someone's wrong conclusion.
 
 ### Two `bin:` forms, both live here
 
@@ -321,9 +326,9 @@ unittest-parallel -s . -t . -p 'test_*.py'
 python3 -m unittest tests.test_llamp_units
 ```
 
-Measured on this box: 135 tests, 22.4 s under the parallel runner and 35.8 s serial. The wall time is
-the TUI module's (its 5 tests bundle the plugin with esbuild and take 22.2 s alone; the runner overlaps
-them with the other 130, which cost 13.6 s serial) — and the lane therefore tests its own bookkeeping
+Measured on this box: 153 tests, 22.9 s under the parallel runner and 39.3 s serial. The wall time is
+the TUI module's (its 5 tests bundle the plugin with esbuild and take 22.8 s alone; the runner overlaps
+them with the other 148, which cost 16.5 s serial) — and the lane therefore tests its own bookkeeping
 CLI with a program the lane indexes, which is the cheapest proof that the recipe in the entry's notes is
 real. What the suite covers:
 
@@ -336,7 +341,8 @@ real. What the suite covers:
 | `test_gguf_probe_sample.py` | the GGUF probe's sample ladder: a weight-sized file wins over a smaller non-weight GGUF, both window edges are asserted (at-or-above the floor, and a 10 GiB checkpoint loses to the pinned test model), a verified cached model is used without any socket step, a cached copy that does not hash is rejected and re-fetched, a fetched payload that does not hash leaves nothing behind, `LLAMP_GGUF_FETCH=0` forbids the download but not a verified cache, a pinned sample outranks the search, an unreadable pin is a miss rather than a crash, and an empty root exits 2 (NO SAMPLE) instead of 0 |
 | `test_gguf_remote.py` | the bin's URL mode, served from fixture bytes by injected `head`/`rng`: a remote GGUF account equals the local one number-for-number while fetching 65 KiB of a 4 MB file; one request for a file inside the window and contiguous, gapless ranges when the prefix grows past it; the transfer cap clamps the window instead of being overshot; a published digest is trusted only in 64-hex form and a 40-hex git blob hash is refused; the three shapes of a broken file print the three different messages; `--same-tensors` refuses a URL and says which command answers remotely |
 | `test_llamp_cost.py` | the token meter: a v2 fixture DB (or a real one via `--db`) yields per-session prompt-side and billed totals, `bins_invoked` matched only at a shell command's executable slot (`grep -n gguf-sections README.md` is not reuse), `bins_touched` split read vs written, `scripts_derived` written vs `scripts_read` opened-only, the used/unused rollup with both script columns, and the three refusals (no session matched, no token accounting, a legacy store pointed at `opencode-sleep-bridge --tokens`) |
-| `test_bench_synth.py` | the battery's fixture writer, with no OpenCode and no model: regions close on the real file size and tensors run contiguous to EOF; packed sizes follow llama.cpp's block math (Q4_0 32 elements per 18 B, Q8_0 per 34); the tensors the generated facts call identical ARE byte-identical read back, and the planted one-byte difference lands inside exactly one tensor; two builds in two processes with different `PYTHONHASHSEED` write byte-identical files (the randomized-`hash(name)` seed this writer had, which made "identical" meaningless); and every fact needle is a figure the writer actually reported |
+| `test_gguf_blocks.py` | `--block-sizes`, each source of a number kept in its own lane: the C reader against a fixture `ggml.c` + `ggml-common.h` pair (defines resolving through each other, C floor division, an unknown `sizeof` or `#define` yielding None rather than 0, a block struct with no `static_assert` staying out of the table rather than half-resolved); the measurement (`span_bounds`, the block sizes a given element count allows, padding counted per tensor); the honesty rules (no source on the box lists candidate geometries and invents no elements per block, and a tensor the geometry cannot explain is named while the account says it does NOT close); and `--same-tensors` naming a difference at the absolute `@file` byte of each file, differing between two fixtures whose headers differ |
+ | `test_bench_synth.py` | the battery's fixture writer, with no OpenCode and no model: regions close on the real file size and tensors run contiguous to EOF; packed sizes follow llama.cpp's block math (Q4_0 32 elements per 18 B, Q8_0 per 34); the tensors the generated facts call identical ARE byte-identical read back, and the planted one-byte difference lands inside exactly one tensor; two builds in two processes with different `PYTHONHASHSEED` write byte-identical files (the randomized-`hash(name)` seed this writer had, which made "identical" meaningless); and every fact needle is a figure the writer actually reported |
 
 No test in the lane opens a socket. The remote path is asserted through `parse_remote(url, head=…, rng=…)`,
 which takes its two request shapes as arguments, and the probe's ladder through an injected fetcher and
