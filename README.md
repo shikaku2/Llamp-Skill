@@ -31,6 +31,34 @@ sessions on one local model, with the tokens read out of each run's own session 
 | **extend** | the program there, the needed feature not, so the feature gets added | 1,360,363 | 95,561 | 1,455,924 | 1.09× cheaper | 11/12 + 7/7 |
 | **baseline** | no lane: no skill, no index, no bin on PATH | 401,858 | 1,183,500 | 1,585,358 | — | 11/12 + 7/7 |
 
+### The same sessions, split by token class
+
+`prompt-side` is not one thing. In these eight sessions it is **exactly `input + cache read`** — no
+cache-write was ever metered — so the headline column is "tokens the model saw fresh" plus "tokens it
+was shown again":
+
+| treatment | input | cache read | output + reasoning | cache read, share of prompt-side | prompt-side per tool call |
+|---|---:|---:|---:|---:|---:|
+| **reuse** | 32,891 | 184,079 | 8,850 | 85 % | 14,464 |
+| **create** | 35,712 | 573,102 | 41,378 | 94 % | 24,352 |
+| **extend** | 45,019 | 1,410,905 | 30,822 | 97 % | 29,118 |
+| **baseline** | 42,133 | 1,543,225 | 76,429 | 97 % | 32,354 |
+
+Both tasks per treatment; `bench/collect.py` writes the per-session rows — input, cache read, output,
+reasoning, tool calls, wall minutes — into the run's `results.json`, so every figure above is one `json`
+read away from the DB that produced it. What the split shows that the prompt-side column cannot:
+
+- **How much the model had to read barely moved** — 32.9k–45.0k fresh input tokens across all four
+  treatments, a 1.4× spread. A lane does not make the model read less; it makes one context get re-shown
+  fewer times. 85–97 % of every session's prompt-side is cache reads, and the entire 7.3× lives there.
+- **Round-trips cost context twice over.** Cache-read per tool call: ~12.3 k in the reuse pair against
+  ~31.5 k in the control's. Fewer calls *and* a smaller context per call — two multiplications, which is
+  where the big ratios come from.
+- **The written side moves too, and it is where flailing shows.** Output + reasoning: 8,850 for reuse vs
+  76,429 for the control; the control's follow-up spent 37,725 tokens *reasoning* against 11,682 written.
+  And `extend` — the most expensive session in tokens — wrote less output than `create` did (11,040 vs
+  12,646), because its cost was re-reading a 1,010-line program 43 times rather than composing text.
+
 What the numbers actually say:
 
 - **Reuse is the cheap case, and it is also the correct one**: 3.21× fewer prompt-side tokens on the
@@ -47,11 +75,51 @@ What the numbers actually say:
   existing program (950 → 1010 lines) with its probe still passing. Judge a lane by its follow-up
   column: 89–96k for every treatment that left a program behind, 1,183,500 for the one that left nothing.
 
+### What the same tokens would have cost
+
+The battery ran on a locally served quant of the model, which bills nothing. Priced at OpenRouter's
+published rates for the hosted model, read 2026-12-05 (reasoning bills as output there):
+
+| token class | $ / M tokens |
+|---|---:|
+| input | 0.15 |
+| output (and reasoning) | 0.47 |
+| cache read | 0.016 |
+| cache read, 5 min | 0.016 |
+| cache creation, 5 min | 0.20 |
+
+| treatment | input | cache read | output + reasoning | **both tasks** | cheaper than control, dollars | cheaper than control, tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| **reuse** | $0.0049 | $0.0029 | $0.0042 | **$0.0120** | **5.56×** | 7.31× |
+| **create** | $0.0054 | $0.0092 | $0.0194 | **$0.0340** | 1.97× | 2.60× |
+| **extend** | $0.0068 | $0.0226 | $0.0145 | **$0.0438** | 1.53× | 1.09× |
+| **baseline** | $0.0063 | $0.0247 | $0.0359 | **$0.0669** | — | — |
+
+- **Money compresses the saving, because the biggest token class is the cheapest one.** A cache read is
+  $0.016 against $0.15 for fresh input and $0.47 for output — 9.4× and 29× cheaper. The 1.54 M cache-read
+  tokens that make the control look catastrophic are $0.0247 of its $0.0669. Reuse's 7.31× in tokens is a
+  5.56× in dollars.
+- **Which treatment is expensive depends on which meter you read.** In tokens `extend` is 1.09× —
+  break-even. Priced, it is 1.53× cheaper than the control, because its cost is cache reads (97 % of its
+  tokens, 52 % of its dollars) and cache reads are the cheap class. A lane whose bill is *re-reading a big
+  program* is a different bill from one whose bill is *writing a lot of prose*, and only the split says
+  which one you have.
+- **Cache creation never fired in these runs**, so the $0.20 / M line has nothing to multiply: prompt-side
+  equals input + cache read exactly in all eight sessions. If a provider meters the first write of a cached
+  prefix instead of folding it into input, price the input column at 0.20 rather than 0.15 — every session
+  rises by 0.05 × its input ($0.0007–$0.0014 here; the control's two tasks go $0.0669 → $0.0690, and the
+  ratios barely move).
+- Rates move, and this is plain `tokens × rate`: no request fees, no batch discount, no provider markup.
+  Each dollar figure is `input×0.15 + cache_read×0.016 + (output + reasoning)×0.47`, all per million, from
+  the counts in `results.json` — so it is reproducible arithmetic on measured counts, not a bill.
+
 Caveats, stated rather than hidden: one session per treatment (`n=1` — the direction of a 7× is
-trustworthy, its third digit is not); prompt-side tokens are cache-read dominated, so the column tracks
-tool-call count as much as cleverness; the comparison is only valid because every session got the same
-task text, model and variant; and *no lane* is not *no tooling* — a system-installed converter was
-readable to the control too. `bench/README.md` lists what else the battery cannot measure.
+trustworthy, its third digit is not); prompt-side is 85–97 % cache reads — exactly `input + cache read`
+here — so the column tracks tool-call count as much as cleverness; the dollar figures are one provider's
+published rates as of 2026-12-05 applied to measured counts, and rates move; the comparison is only valid
+because every session got the same task text, model and variant; and *no lane* is not *no tooling* — a
+system-installed converter was readable to the control too. `bench/README.md` lists what else the battery
+cannot measure.
 
 ## Install — recommended: let the CLI wire the machine
 

@@ -71,6 +71,17 @@ and a session that wrote a new one derived everything again.
 intelligence. Compare treatments with the same task text, and read the billed total next to it; the
 ordering held in every battery run here.
 
+Two things the split columns are for. First, **the cost is not one number**: in the battery's runs
+`prompt-side` came out as exactly `input + cache read` (no cache-write metered), with cache reads 85–97 %
+of it, while fresh `input` stayed within 1.4× across all four treatments. A treatment that re-reads a big
+program and a treatment that writes a lot of prose have the same prompt-side total and different bodies.
+Second, **dollars are a separate translation**, because the token classes do not cost the same: at a
+provider's published per-MTok rates (this model, 2026-12-05: input 0.15, output 0.47 with reasoning
+billing as output, cache read 0.016, cache creation 0.20) the control's 1.54 M cache-read tokens are one
+third of its bill, and reuse's 7.31× token saving reads 5.56× in money. `cost` prints counts, not prices;
+`tokens × rate` is arithmetic you do after, and it needs the counts split. A locally served model bills
+nothing at all, which is why every figure in the report is a token figure first.
+
 ## Isolation (what makes a run's number mean anything)
 
 - per run: `XDG_CONFIG_HOME` (AGENTS.md + provider config), `XDG_DATA_HOME` (its own DB),
