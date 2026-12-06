@@ -11,10 +11,16 @@ Two claims are tested, because both are the ones a token-savings measurement sta
   2. THE TOKEN ARITHMETIC. prompt-side = input + cache read + cache write; billed total adds
      output + reasoning; the lane rollup groups sessions by whether they touched an indexed bin and
      prints means recomputed by hand here.
+  3. THE PRICE TRANSLATION (`--rates`). The token classes do not cost the same, so pricing is a
+     separate claim from counting: reasoning bills as output, a cache write bills as input unless a
+     fourth (cache-creation) rate is given, no rates means NO dollars are printed (a locally served
+     model bills nothing, and an invented rate would print an invented bill), and junk rates REFUSE
+     before the DB is opened. The priced fixture is the battery's own reuse and create sessions, so
+     the flag reproduces the figures README.md publishes instead of inventing new ones.
 
 A synthetic v2 session DB and a synthetic index in a temp dir: the real session store and the real
 lane index are never opened. Exit: 0 report | 1 REFUSE (no db, not a v2 db, no token columns, no
-session matched).
+session matched, --rates not a list of finite non-negative numbers).
 """
 import json
 import os
@@ -272,6 +278,184 @@ class TestCostReport(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not a v2 session DB", r.stdout)
         self.assertIn("opencode-sleep-bridge --tokens", r.stdout)
+
+
+class TestPricing(unittest.TestCase):
+    """`cost --rates input,output,cache_read[,cache_write]`: dollars per MILLION tokens.
+
+    The fixture's counts and rates are chosen so every dollar figure is exact at the 4 decimals the
+    report prints: a rounding fuzz in the price column would otherwise be indistinguishable from a
+    wrong rate. The last test then runs the same code over the battery's real counts, which are the
+    figures README.md publishes.
+    """
+
+    RATES3 = "0.1,0.4,0.02"
+    RATES4 = "0.1,0.4,0.02,0.3"
+    # (id, input, output, reasoning, cache_read, cache_write), priced at RATES3 then RATES4
+    REUSE = ("reuse-session", 10_000, 1_000, 1_000, 50_000, 0)      # $0.0028 both
+    DERIVE = ("derive-session", 20_000, 3_000, 2_000, 100_000, 0)   # $0.0060 both
+    CACHEW = ("cache-write", 0, 0, 0, 0, 1_000_000)                 # $0.1000 / $0.3000
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = Path(self._td.name)
+        self.index = _lane(self.td)
+        self.db = self._priced_db()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _priced_db(self) -> Path:
+        """Three sessions: one RUNS an indexed bin, one writes its own script, one is all cache write."""
+        db = self.td / "priced.db"
+        con = sqlite3.connect(db)
+        con.executescript("""
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, slug TEXT, directory TEXT, title TEXT,
+                agent TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER,
+                tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER,
+                time_created INTEGER, time_updated INTEGER, time_idle INTEGER);
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+                call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT,
+                PRIMARY KEY (message_id, ordinal));
+        """)
+        model = json.dumps({"id": "m", "providerID": "local", "variant": "medium"})
+        for sid, inp, out, reason, cr, cw in (self.REUSE, self.DERIVE, self.CACHEW):
+            con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (sid, sid, "/scratch/P", sid, "build", model, 0.0,
+                         inp, out, reason, cr, cw, NOW, NOW, NOW))
+        parts = [("reuse-session", _tool("shell", command="bin/gguf-sections --keys a.gguf")),
+                 ("derive-session", _tool("write", path="/scratch/P/handrolled.py", content="x\n"))]
+        for i, (sid, data) in enumerate(parts):
+            con.execute("INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)",
+                        (f"m{i}", sid, i, "tool", f"c{i}", NOW, NOW, data))
+        con.commit()
+        con.close()
+        return db
+
+    def _run(self, *extra):
+        return run_cli("--index", str(self.index), "cost", "--db", str(self.db), *extra)
+
+    # ---- the rate parser: this is where a wrong bill would come from ----
+
+    def test_no_rates_means_no_invented_bill(self):
+        self.assertIsNone(li._rates(""))
+        self.assertIsNone(li._rates("   "))
+        out = self._run("--session", "reuse-session").stdout
+        self.assertNotIn("priced", out)  # a local model bills nothing: the tool invents nothing
+
+    def test_three_rates_bill_a_cache_write_as_input(self):
+        self.assertEqual(li._rates(self.RATES3),
+                         {"input": 0.1, "output": 0.4, "cache_read": 0.02, "cache_write": 0.1})
+
+    def test_a_fourth_rate_is_a_separate_cache_creation_price(self):
+        r = li._rates(self.RATES4)
+        self.assertEqual(r["cache_write"], 0.3)
+        self.assertEqual(r["input"], 0.1)
+
+    def test_one_rate_prices_every_class(self):
+        self.assertEqual(li._rates("0.3"),
+                         {"input": 0.3, "output": 0.3, "cache_read": 0.3, "cache_write": 0.3})
+
+    def test_junk_negative_and_infinite_rates_refuse(self):
+        for bad in ("0.1,cheap,0.02", "0.1,-0.4,0.02", "0.1,0.4", "0.1,0.4,0.02,0.3,0.9",
+                    "0.1,inf,0.02", "nan,0.4,0.02"):
+            with self.assertRaises(ValueError, msg=bad):
+                li._rates(bad)
+            r = self._run("--session", "reuse-session", "--rates", bad)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("REFUSE: --rates", r.stdout, bad)
+
+    def test_bad_rates_refuse_before_the_db_is_opened(self):
+        r = run_cli("--index", str(self.index), "cost", "--db", str(self.td / "absent.db"),
+                    "--rates", "not,a,rates")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("REFUSE: --rates", r.stdout)
+        self.assertNotIn("no session DB", r.stdout)
+
+    # ---- the arithmetic, against hand-computed exact figures ----
+
+    def test_reasoning_bills_as_output(self):
+        tok = {"input": 0, "output": 1000, "reasoning": 1000, "cache_read": 0, "cache_write": 0}
+        self.assertEqual(li._usd(tok, li._rates("0,0.4,0")), 0.0008)   # 2000 generated x 0.4
+        self.assertEqual(li._usd(tok, li._rates("0,0.4,0,0")), 0.0008)
+
+    def test_a_cache_write_bills_at_the_input_rate_or_the_fourth_rate(self):
+        tok = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 1_000_000}
+        self.assertEqual(li._usd(tok, li._rates(self.RATES3)), 0.1)   # 1M x 0.1, the input rate
+        self.assertEqual(li._usd(tok, li._rates(self.RATES4)), 0.3)   # 1M x 0.3, cache creation
+        three = self._run("--session", "cache-write", "--rates", self.RATES3).stdout
+        four = self._run("--session", "cache-write", "--rates", self.RATES4).stdout
+        self.assertIn("priced       $0.1000  = input $0.0000 + cache read $0.0000 + cache write "
+                      "$0.1000 + output+reasoning $0.0000", three)
+        self.assertIn("priced       $0.3000", four)
+        self.assertIn("cache write $0.3000", four)
+
+    def test_the_cli_prints_the_bill_and_its_class_split(self):
+        r = self._run("--session", "reuse-session", "--rates", self.RATES3)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        self.assertIn("priced = tokens x --rates ($ per million: input 0.1, output+reasoning 0.4, "
+                      "cache read 0.02, cache write 0.1)", out)
+        self.assertIn("priced       $0.0028  = input $0.0010 + cache read $0.0010 + cache write "
+                      "$0.0000 + output+reasoning $0.0008", out)
+        # pricing ADDS a line: the token columns are printed exactly as they are without --rates
+        self.assertIn("prompt-side  60,000   billed total 62,000", out)
+        self.assertIn("input 10,000  output 1,000  reasoning 1,000", out)
+
+    def test_the_rollup_prices_each_group_and_shows_the_dollar_gap(self):
+        out = self._run("--session", "reuse-session,derive-session", "--rates", self.RATES3).stdout
+        roll = out.split("---- lane rollup ----")[1]
+        self.assertIn("priced", roll)                      # the column exists only with --rates
+        self.assertIn("$0.0028", roll)                     # the session that ran the indexed bin
+        self.assertIn("$0.0060", roll)                     # the session that wrote its own script
+        self.assertIn("$+0.0032 per session", roll)
+        self.assertIn("1.54M cache-read", roll)            # why money and tokens disagree
+        plain = self._run("--session", "reuse-session,derive-session").stdout
+        self.assertNotIn("priced", plain.split("---- lane rollup ----")[1])
+
+    def test_json_carries_the_bill_and_the_rates_it_used(self):
+        r = self._run("--session", "reuse-session,derive-session", "--rates", self.RATES4, "--json")
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["rates_usd_per_million_tokens"], li._rates(self.RATES4))
+        by = {s["session_id"]: s for s in payload["sessions"]}
+        self.assertEqual(by["reuse-session"]["priced_usd"], 0.0028)
+        self.assertEqual(by["reuse-session"]["priced_by_class_usd"],
+                         {"input": 0.001, "cache_read": 0.001, "cache_write": 0.0,
+                          "output_reasoning": 0.0008})
+        self.assertEqual(by["derive-session"]["priced_usd"], 0.006)
+        self.assertEqual(payload["rollup"]["used"]["mean_priced_usd"], 0.0028)
+        self.assertEqual(payload["rollup"]["unused"]["mean_priced_usd"], 0.006)
+        # the class split sums to the bill, and both are the same arithmetic
+        parts = by["derive-session"]["priced_by_class_usd"]
+        self.assertEqual(round(sum(parts.values()), 6), 0.006)
+        self.assertIn("tokens x the rates passed to --rates", payload["rollup"]["pricing_note"])
+        self.assertEqual(by["reuse-session"]["cost"], 0.0)  # the DB's own column: 0 for a local model
+        plain = json.loads(self._run("--session", "reuse-session", "--json").stdout)
+        self.assertNotIn("priced_usd", plain["sessions"][0])
+        self.assertNotIn("rates_usd_per_million_tokens", plain)
+        self.assertNotIn("mean_priced_usd", plain["rollup"]["used"])
+
+    def test_it_reproduces_the_published_battery_prices(self):
+        """The real battery counts, priced at the rates README.md quotes: $0.0070 and $0.0280."""
+        rates = li._rates("0.15,0.47,0.016")
+        reuse = {"input": 17200, "output": 3595, "reasoning": 2098, "cache_read": 108143,
+                 "cache_write": 0}
+        create = {"input": 21852, "output": 10317, "reasoning": 25347, "cache_read": 497231,
+                  "cache_write": 0}
+        self.assertEqual(round(li._usd(reuse, rates), 4), 0.007)
+        self.assertEqual(round(li._usd(create, rates), 4), 0.028)
+        # and the four-treatment totals the README table prints: $0.0120 / $0.0340 / $0.0438 / $0.0669
+        both = {
+            "reuse": ((17200, 3595, 2098, 108143), (15691, 1315, 1842, 75936)),
+            "create": ((21852, 10317, 25347, 497231), (13860, 2329, 3385, 75871)),
+            "extend": ((28379, 9856, 17567, 1331984), (16640, 1184, 2215, 78921)),
+            "baseline": ((17798, 13104, 13918, 384060), (24335, 11682, 37725, 1159165)),
+        }
+        want = {"reuse": 0.012, "create": 0.034, "extend": 0.0438, "baseline": 0.0669}
+        for label, sessions in both.items():
+            total = sum(li._usd({"input": i, "output": o, "reasoning": r, "cache_read": c,
+                                 "cache_write": 0}, rates) for i, o, r, c in sessions)
+            self.assertEqual(round(total, 4), want[label], label)
 
 
 class TestLaneBinNeedles(unittest.TestCase):

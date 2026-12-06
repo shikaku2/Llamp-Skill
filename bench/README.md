@@ -78,9 +78,11 @@ program and a treatment that writes a lot of prose have the same prompt-side tot
 Second, **dollars are a separate translation**, because the token classes do not cost the same: at a
 provider's published per-MTok rates (this model, 2026-12-05: input 0.15, output 0.47 with reasoning
 billing as output, cache read 0.016, cache creation 0.20) the control's 1.54 M cache-read tokens are one
-third of its bill, and reuse's 7.31× token saving reads 5.56× in money. `cost` prints counts, not prices;
-`tokens × rate` is arithmetic you do after, and it needs the counts split. A locally served model bills
-nothing at all, which is why every figure in the report is a token figure first.
+third of its bill, and reuse's 7.31× token saving reads 5.56× in money. `cost` reports the counts, and
+`cost --rates input,output,cache_read[,cache_write]` does that translation for you, printing a priced
+line per session and a priced rollup column; pass it the rates you are actually quoted, and read the
+dollars as `tokens × rate`, never as a bill. A locally served model bills nothing at all — with no
+`--rates` the tool prints no dollars, which is why every figure in the report is a token figure first.
 
 ## Isolation (what makes a run's number mean anything)
 

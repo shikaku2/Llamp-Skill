@@ -112,6 +112,8 @@ published rates for the hosted model, read 2026-12-05 (reasoning bills as output
 - Rates move, and this is plain `tokens × rate`: no request fees, no batch discount, no provider markup.
   Each dollar figure is `input×0.15 + cache_read×0.016 + (output + reasoning)×0.47`, all per million, from
   the counts in `results.json` — so it is reproducible arithmetic on measured counts, not a bill.
+  `llamp-index cost --session … --rates 0.15,0.47,0.016` prints exactly these figures straight out of
+  each run's own session DB, which is how this table was checked.
 
 Caveats, stated rather than hidden: one session per treatment (`n=1` — the direction of a 7× is
 trustworthy, its third digit is not); prompt-side is 85–97 % cache reads — exactly `input + cache read`
@@ -200,6 +202,7 @@ post-task hook (sweep scratch for a script worth promoting).
 llamp-index cost --limit 10                              # the 10 most recent sessions
 llamp-index cost --session ses_x,ses_y --json            # the exact pairs you are comparing
 llamp-index cost --dir ~/experiments --since 1764000000000   # epoch ms
+llamp-index cost --session ses_x,ses_y --rates 0.15,0.47,0.016,0.20   # the same counts, priced
 ```
 
 Per session it prints the billed token columns, two sums, and the reuse evidence:
@@ -208,6 +211,18 @@ Per session it prints the billed token columns, two sums, and the reuse evidence
   a context-injecting lane does its damage or its good. **billed total** adds `output + reasoning`.
   OpenCode stores these as cumulative per-session columns: there are no per-turn usage rows in the DB,
   so a session is one number, not a curve.
+- **`--rates input,output,cache_read[,cache_write]`** adds a priced line per session and a priced column
+  to the rollup: dollars, at the rates you pass, each in dollars per **million** tokens. Reasoning bills
+  as output (that is how the published per-class rates are written); a cache *write* bills as input unless
+  a fourth rate — a cache-creation price — is given; one value prices every class. Without the flag no
+  dollars are printed at all: a locally served model bills nothing, and a rate invented by the tool would
+  print an invented bill. The bill is split by class so "what is this money made of" is answerable per
+  session, and the rates are echoed in `--json` beside the figures they produced. What the DB's own
+  `cost` column holds is what OpenCode recorded (0.0000 for a local model) — never this translation.
+  This is the arithmetic behind the priced table at the top of this file: run over the battery's eight
+  sessions with `--rates 0.15,0.47,0.016` it prints $0.0070 + $0.0051 (reuse), $0.0280 + $0.0060 (create),
+  $0.0385 + $0.0054 (extend) and $0.0215 + $0.0454 (the control); summed before rounding those pairs are
+  $0.0120, $0.0340, $0.0438 and $0.0669, the four totals in that table.
 - **`bins run`** — indexed bins the session *executed*, matched at the executable slot of each simple
   command (`bin/gguf-sections …`, `python3 bin/x.py`, `~/.local/bin/x`, and the command inside
   `bash -c '…'`). Naming a bin in an argument (`grep -n gguf-sections README.md`) or reading its source
