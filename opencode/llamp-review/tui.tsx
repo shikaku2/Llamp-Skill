@@ -458,9 +458,16 @@ export default Plugin.define({
         return
       }
       const q = readQueue()
+      // Sync the sidebar counters from the SAME fresh read that feeds the dialog: the queue can
+      // change on disk between refreshes (another session's sweep, a manual `llamp-index pending`
+      // in a terminal). Opening the review IS the moment the human checks the truth, so the
+      // sidebar must agree with what the dialog shows — measured bug: a stale "9 pending" sidebar
+      // over a queue that review() read as empty.
+      refreshUI() // sidebar-sync: the dialog's fresh queue read re-counts the sidebar too
       startSpin()
       await probeAll(false)
       stopSpin()
+      refreshUI() // sidebar-sync: again after probeAll, so measured reflects the fresh verdicts
       // No early return: with an empty queue this IS the useful view - the installed entries,
       // the denial history, and the place from which probing is triggered. The only state worth
       // a toast is a lane with nothing anywhere, and even that shows the dialog.

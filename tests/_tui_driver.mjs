@@ -5,6 +5,8 @@
 // argv: [node, this file, <plugin bundle>, --retire NAME]   and HOME must point at the fixture lane
 // (the plugin resolves everything through os.homedir(), which is the same trick `install`
 // uses, so no path is hardcoded here).
+import fs from "node:fs"
+import os from "node:os"
 import { pathToFileURL } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
 
@@ -15,12 +17,15 @@ const cmds = []
 const toasts = []
 let dialog = null
 let showCount = 0 // how many times ANYTHING called dialog.show(); setup MUST NOT, only a click/slash
+let memoryState = null // the sidebar counters object: --sidebar-sync reads it to see whether
+// opening the review re-read the queue (a stale "N pending" over a queue that review() read empty).
 
 const context = {
   theme: { text: { base: "base", muted: "muted", faint: "faint" } },
   storage: {
     memory: (_k, o) => {
       const d = { ...o.initial }
+      memoryState = d
       return [() => d, (f) => f(d)]
     },
   },
@@ -67,6 +72,51 @@ if (process.argv[3] === "--sweep-only") {
   let w = 0
   while (showCount === 0 && w < 8000) { await sleep(250); w += 250 }
   console.log(JSON.stringify({ sweepShowCount: showCount, waitedMs: w }, null, 1))
+  process.exit(0)
+}
+
+// --sidebar-sync: reproduce the reported bug. The sidebar's "N pending" is only recomputed by
+// refreshUI(), which used to run at setup / sweep / probe — NEVER when the review opened. So a
+// queue that changed on disk after setup (another session swept, or a manual `llamp-index pending`
+// run in a terminal) left the sidebar stale while the freshly-read dialog showed nothing: the
+// reported "says 9 pending, clicking shows nothing". The driver lets setup read the EMPTY fixture
+// queue, THEN writes 9 candidates, THEN opens the review. With the fix the sidebar count equals
+// what the dialog shows; pre-fix the sidebar keeps its stale 0.
+if (process.argv[3] === "--sidebar-sync") {
+  const want = Number(process.argv[4] ?? 9)
+  // Let the SETUP pass (refreshUI at setup + the probeNow subprocess) finish BEFORE mutating
+  // the queue: otherwise its late refreshUI could re-count the new candidates on its own and
+  // the reverted build would falsely pass. 2 s covers a stub-probed fixture comfortably.
+  await sleep(2000)
+  const pendingPath = `${os.homedir()}/.agents/llamp/pending.json`
+  const q = JSON.parse(fs.readFileSync(pendingPath, "utf8"))
+  const before = memoryState ? memoryState.pend : null // what setup's refreshUI saw: the empty fixture queue
+  q.candidates = Array.from({ length: want }, (_, k) => ({
+    i: k + 1, path: `${os.homedir()}/.cache/scratch/sync_${k}.py`, verdict: "NEW",
+    doc: "fixture candidate for the sidebar-sync check", overlap: "", size: 100, mtime: "2026-12-10",
+  }))
+  q.generated = "2026-12-10T00:00:00"
+  fs.writeFileSync(pendingPath, JSON.stringify(q, null, 1))
+  const review0 = cmds.flatMap((c) => (c && c.commands) || []).find((c) => c.id === "llamp.review")
+  if (!review0) { console.log(JSON.stringify({ error: "no llamp.review command registered" })); process.exit(1) }
+  review0.run()
+  let w = 0
+  while (dialog === null && w < 40_000) { await sleep(250); w += 250 }
+  const all = []
+  const walkText = (n) => {
+    if (typeof n === "string") { all.push(n); return }
+    if (Array.isArray(n)) { n.forEach(walkText); return }
+    if (n && typeof n === "object") Object.values(n).forEach((v) => { if (v && typeof v !== "function") walkText(v) })
+  }
+  walkText(dialog)
+  const header = all.find((t) => t.includes("pending") && t.includes("llamp")) ?? ""
+  const m = header.match(/(\d+) pending/)
+  console.log(JSON.stringify({
+    sidebarPendAfterSetup: before,
+    sidebarPendAfterReview: memoryState ? memoryState.pend : null,
+    dialogHeaderPend: m ? Number(m[1]) : null,
+    waitedMs: w,
+  }, null, 1))
   process.exit(0)
 }
 

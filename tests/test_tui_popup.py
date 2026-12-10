@@ -331,6 +331,85 @@ class TestReviewPopup(unittest.TestCase):
                 self.assertGreaterEqual(data[key], 1,
                 f"ungated redraw opened {data[key]} dialogs on {flag}: the other tests are vacuous")
 
+    @unittest.skipUnless(ESBUILD and NODE, "needs esbuild and node to drive the TUI plugin")
+    def test_sidebar_pending_count_syncs_when_review_opens(self):
+        """Opening the review must refresh the SIDEBAR counters, not just the dialog.
+
+        Reported bug: the sidebar said "9 pending" while clicking showed an empty queue. The
+        queue on disk WAS empty (a manual `llamp-index pending deny` in a terminal, or another
+        session's sweep, changed it after this TUI instance last ran refreshUI — which only
+        fires at setup / sweep / probe). review() re-read the queue for the dialog but never
+        re-counted the sidebar, so the counter froze at whatever it was at startup. The driver
+        opens with the fixture's EMPTY queue, writes 9 candidates, then opens the review: the
+        sidebar count must equal what the dialog header shows. The second half reverts the
+        marked `refreshUI() // sidebar-sync` line and asserts the mismatch (0 vs 9), so this
+        test is not vacuous.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            def build_fixture() -> Path:
+                home = Path(tmp) / "home"
+                lamp = home / ".agents" / "llamp"
+                (lamp / "bin").mkdir(parents=True, exist_ok=True)
+                for f in (lamp / "bin" / "llamp-index", lamp / "pending.json", lamp / "llamp.md"):
+                    if f.is_symlink() or f.exists():
+                        f.unlink()
+                (lamp / "bin" / "llamp-index").symlink_to(DEFAULT_CLI)
+                (lamp / "llamp.md").write_text((LANE / "llamp.md").read_text(encoding="utf8"),
+                                               encoding="utf-8")
+                (lamp / "selftests").mkdir(exist_ok=True)
+                (lamp / "selftests" / "llamp-index.py").write_text(
+                    "# fixture stub probe\nprint('OK: fixture probe')\n", encoding="utf-8")
+                (lamp / "pending.json").write_text(json.dumps(
+                    {"generated": "2026-11-30T00:00:00", "candidates": [], "declined": [],
+                     "superseded": [], "folded": {"duplicates": [], "already_indexed": [],
+                                                   "pointers": []}}, indent=1), encoding="utf-8")
+                return home
+
+            def bundle_from(text: str, out: Path):
+                src = Path(tmp) / out.name.replace(".mjs", ".tsx")
+                src.write_text(text, encoding="utf-8")
+                r = subprocess.run(
+                    [ESBUILD, str(src), "--bundle", "--platform=node", "--format=esm",
+                     f"--alias:@opencode/plugin/tui={LANE / 'tests' / '_tui_shim_tui.js'}",
+                     f"--inject:{LANE / 'tests' / '_tui_shim_jsx.js'}",
+                     "--jsx-factory=__jsx", f"--outfile={out}"],
+                    capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, f"esbuild: {r.stderr[:400]}")
+
+            def drive(bundle: Path, home: Path) -> dict:
+                out = subprocess.run(
+                    [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle),
+                     "--sidebar-sync", "9"],
+                    env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
+                return json.loads(out.stdout)
+
+            src = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
+            marker = "refreshUI() // sidebar-sync"
+            self.assertEqual(src.count(marker), 2,
+                             "review() must refresh the sidebar on open AND after the probe pass")
+
+            # 1. as shipped: the sidebar re-counts when the review opens, and agrees with the dialog
+            home = build_fixture()
+            bundle_from(src, Path(tmp) / "plugin.mjs")
+            data = drive(Path(tmp) / "plugin.mjs", home)
+            self.assertEqual(data["sidebarPendAfterSetup"], 0, "fixture setup should start empty")
+            self.assertEqual(data["sidebarPendAfterReview"], 9,
+                             f"sidebar did not re-count on open: {data}")
+            self.assertEqual(data["dialogHeaderPend"], 9, f"dialog header wrong: {data}")
+            self.assertEqual(data["sidebarPendAfterReview"], data["dialogHeaderPend"],
+                             "sidebar and dialog disagree — exactly the reported bug")
+
+            # 2. non-vacuity: remove the marked line and the mismatch appears (0 vs 9)
+            reverted = "\n".join(l for l in src.splitlines() if marker not in l)
+            self.assertEqual(len(src.splitlines()) - len(reverted.splitlines()), 2)
+            home2 = build_fixture()  # same tmp dir: the driver rewrites the queue per run
+            bundle_from(reverted, Path(tmp) / "plugin_reverted.mjs")
+            bad = drive(Path(tmp) / "plugin_reverted.mjs", home2)
+            self.assertEqual(bad["dialogHeaderPend"], 9, "reverted build must still render 9 rows")
+            self.assertEqual(bad["sidebarPendAfterReview"], 0,
+                             f"reverted build still synced the sidebar, so test 1 is vacuous: {bad}")
+
     def test_the_plugin_ships_no_personal_paths(self):
         body = (LANE / "opencode" / "llamp-review" / "tui.tsx").read_text(encoding="utf-8")
         self.assertNotIn("/home/", body, "a personal home path in a public plugin")
