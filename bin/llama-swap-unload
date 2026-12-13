@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""llama-swap-unload — free the machine by asking llama-swap to unload what it owns.
+
+Why this exists: on a box where llama-swap boots a model itself, the model server's own stop
+commands do not reach it. Strata's `launch --stop`, for instance, only stops the profiles it OWNS —
+a saved profile whose id starts with `launch-` whose state is ready/starting/failed/stale
+(terminal/strata_cli/launch/cmd.py _stop_all). A model llama-swap boots as `strata serve --profile
+<run config>` has no owner host, and the process record its server writes carries profile=None
+(serve/lifeline.py reads STRATA_RUNTIME_PROFILE, which only `runtime start` sets), so neither
+`launch --stop` nor `runtime cleanup` touches it: cleanup ends only LEFTOVERS, and
+strata_control/procs.py leftovers() skips a record whose starter is still alive. What does work is
+llama-swap's own API: POST /api/models/unload unloads every RUNNING process
+(internal/server/apigroup.go handleAPIUnloadAll -> internal/router/base.go Unload(0)), each drained
+with its profile's unloadTimeout, and the request blocks until the scheduler has stopped them.
+
+What this tool does: it reads the swap's OWN --config file and --listen address out of the running
+llama-swap process, so nothing about a particular machine is baked in. It lists the profiles, marks
+which are model-server-backed and which are resident now (grouping a server with the engine process
+it started, which is the one holding the GPU), then POSTs the unload and reports how much RAM and
+VRAM came back. It never signals a process itself: it calls llama-swap's API, and only under
+--sweep-leftovers it runs the model server's own cleanup command for engines a crashed host left.
+
+Unloading is a full stop: everything resident goes, subagent pools included, which is what you want
+before a run that needs the whole card — llama-swap swaps a model back in when something asks for it
+again (a cold swap-in of a large model costs about a minute, so warm one deliberately if you need it
+fast).
+
+CAVEAT, one claim proven on one harness only. The intended use is a chain in ONE command,
+`llama-swap-unload --unload && <the heavy run>`, so the freed RAM is still free while the run works
+and a model is only swapped back in after it, on its next request. That chain is proven working on
+OpenCode sessions only, where this was measured. Under a different agent, launcher or shell it is an
+expectation, not a measurement: what competes for the card while your command runs, and how fast a
+model is swapped back in afterwards, depends on the harness that issued the unload in the first place
+(an agent whose own model was just unloaded usually pays a ~1 minute reload coming back).
+
+Canonical copy lives in the llamp lane: apps/llamp/bin/llama-swap-unload, versioned in the public
+repo (github.com/shikaku2/Llamp-Skill), so its bug fixes have history.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+# Which process is which, decided on ARGV TOKENS (never a substring: a model server's own entry file
+# is commonly named .../serve/server.py, so a text search for "serve" matches everything, and some
+# engines are shipped under the SAME program name as the launcher):
+#   the server   python3.12 .../serve/server.py --engine <name> --config <run cfg> --port 5906
+#                or  <name> serve --profile <run cfg> --port 5906
+#   the engine   an executable given the token --serve (a launcher script is never given that token;
+#                its subcommand appears as plain `serve`)
+PY_NAMES = {"python3", "python3.11", "python3.12", "python3.13", "python"}
+
+
+def read_cmdline(pid):
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+
+
+def proc_table():
+    """{pid: argv} for every process readable here."""
+    out = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        cmd = read_cmdline(int(entry))
+        if cmd:
+            out[int(entry)] = cmd
+    return out
+
+
+def has_token(cmd, token):
+    return any(part == token for part in cmd)
+
+
+def is_engine(cmd):
+    """An engine process: a non-script executable given the --serve token."""
+    if not cmd or os.path.basename(cmd[0]) in PY_NAMES or not has_token(cmd, "--serve"):
+        return False
+    return True
+
+
+def is_server(cmd):
+    """A model server: the process that owns the API port and started the engine."""
+    if not cmd:
+        return False
+    if os.path.basename(cmd[0]) in PY_NAMES:
+        return any(part.endswith("server.py") for part in cmd) or has_token(cmd, "--profile")
+    return has_token(cmd, "serve") and (has_token(cmd, "--config") or has_token(cmd, "--profile"))
+
+
+def find_swap(table=None):
+    """The running llama-swap: its pid, the config it was given, the address it listens on."""
+    table = table if table is not None else proc_table()
+    found = []
+    for pid, cmd in table.items():
+        exe = os.path.basename(cmd[0])
+        if not exe.startswith("llama-swap"):
+            continue
+        cfg = listen = None
+        for i, part in enumerate(cmd):
+            if part == "--config" and i + 1 < len(cmd):
+                cfg = cmd[i + 1]
+            elif part.startswith("--config="):
+                cfg = part.split("=", 1)[1]
+            elif part == "--listen" and i + 1 < len(cmd):
+                listen = cmd[i + 1]
+            elif part.startswith("--listen="):
+                listen = part.split("=", 1)[1]
+        found.append({"pid": pid, "config": cfg, "listen": listen, "cmd": " ".join(cmd)})
+    return found
+
+
+def read_yaml(path):
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        die(2, f"cannot read the swap config {path}: {exc}")
+    except Exception as exc:  # noqa: BLE001 - a broken config is a config problem, not a crash
+        die(2, f"the swap config {path} is not readable YAML: {exc}")
+
+
+def expand(value, macros):
+    """Resolve ${NAME} the way llama-swap does, including a macro that names another macro."""
+    if not isinstance(value, str):
+        return value
+    for _ in range(6):
+        names = re.findall(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", value)
+        if not names:
+            break
+        for name in names:
+            value = value.replace("${" + name + "}", str(macros.get(name, "${" + name + "}")))
+        if all(name not in macros for name in names):
+            break
+    return value
+
+
+def profiles(config):
+    """{swap id: what it is} from the swap config: which command boots it, which run config that
+    command names, its unloadTimeout. A proxyURL profile is a profile too, and boots nothing here."""
+    models = config.get("models") or {}
+    globals_ = config.get("macros") or {}
+    out = {}
+    for mid, spec in models.items():
+        if not isinstance(spec, dict):
+            continue
+        macros = dict(globals_)
+        for key, value in (spec.get("macros") or {}).items():
+            macros[key] = expand(value, macros)          # a model macro may name a global one
+        cmd = expand(spec.get("cmd") or "", macros)
+        match = re.search(r"--profile\s+(\S+)", cmd)
+        out[mid] = {
+            "id": mid,
+            "name": spec.get("name") or mid,
+            "server": bool(cmd.strip()) and "--profile" in cmd,
+            "run_config": match.group(1) if match else None,
+            "proxy": bool(spec.get("proxyURL")),
+            "unload_timeout": spec.get("unloadTimeout") or config.get("unloadTimeout") or 0,
+            "ttl": spec.get("ttl"),
+            "cmd": cmd,
+        }
+    return dict(sorted(out.items()))
+
+
+def model_name(run_config_path):
+    """The id the model server answers as: the run config's own model_name. A swap id that has to
+    match what the server reports follows this, not the config FILE's name."""
+    try:
+        cfg = json.loads(Path(run_config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = cfg.get("model_name")
+    return value if isinstance(value, str) else None
+
+
+def children(pid):
+    """Kernel-reported children, where it publishes them (empty for a process that does not reap)."""
+    out = []
+    try:
+        raw = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for part in raw.split():
+        if part.isdigit():
+            out.append(int(part))
+    return out
+
+
+def parent_map(table=None):
+    """{pid: ppid} from /proc/<pid>/stat field 4 (field 2 is the executable name)."""
+    table = table if table is not None else proc_table()
+    out = {}
+    for pid in table:
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            fields = raw[raw.rindex(")") + 2:].split()
+            out[pid] = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            out[pid] = 0
+    return out
+
+
+def same_path(a, b):
+    """Two names of the same run config file: a swap macro's and a live command line's."""
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return str(a) == str(b)
+
+
+def vm_rss(pid):
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        return 0
+    return 0
+
+
+def process_age(pid):
+    """Seconds since the process started (/proc/<pid>/stat field 22, the same clock a model server
+    uses for a process start token)."""
+    try:
+        uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = raw[raw.rindex(")") + 2:].split()
+        return int(uptime - int(fields[19]) / os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def server_groups(table=None):
+    """One group per running model server: the server process, the engine it started (the one holding
+    the GPU), and the shell shim llama-swap execs (that shim is how the swap owns the group)."""
+    table = table if table is not None else proc_table()
+    parents = parent_map(table)
+    groups = []
+    for pid, cmd in table.items():
+        if not is_server(cmd):
+            continue
+        joined = " ".join(cmd)
+        group = {"pid": pid, "cmd": joined, "profile": None, "port": None, "members": [pid],
+                 "rss": vm_rss(pid), "shim": None, "engine": None}
+        match = re.search(r"--profile\s+(\S+)", joined)
+        if match:
+            group["profile"] = match.group(1)
+        match = re.search(r"--port\s+(\d+)", joined)
+        if match:
+            group["port"] = match.group(1)
+        parent = parents.get(pid)
+        if parent and os.path.basename(table.get(parent, [""])[0]) in ("bash", "sh", "zsh"):
+            group["shim"] = parent
+            group["members"].append(parent)
+            group["rss"] += vm_rss(parent)
+        for other, other_cmd in table.items():
+            if other in group["members"] or not is_engine(other_cmd):
+                continue
+            if parents.get(other) == pid or other in children(pid):
+                group["members"].append(other)
+                group["rss"] += vm_rss(other)
+                group["engine"] = other
+        groups.append(group)
+    return sorted(groups, key=lambda g: g["pid"])
+
+
+def orphan_engines(table=None):
+    """Engine processes whose starter is gone — what a crashed server left holding the GPU. A
+    swap-owned engine is NOT one of these: llama-swap drains it with SIGTERM to the whole process
+    group, and this tool never signals it itself."""
+    table = table if table is not None else proc_table()
+    parents = parent_map(table)
+    server_pids = {pid for pid, cmd in table.items() if is_server(cmd)}
+    out = []
+    for pid, cmd in table.items():
+        if not is_engine(cmd):
+            continue
+        chain = parents.get(pid, 0)
+        for _ in range(6):
+            if chain in server_pids:
+                break
+            chain = parents.get(chain, 0)
+        else:
+            out.append(pid)
+    return sorted(out)
+
+
+def meminfo():
+    out = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            out[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def vram_used():
+    """(used, total) bytes, from whichever GPU query tool this machine has, or None if it has none."""
+    rocm = shutil.which("rocm-smi")
+    if rocm:
+        text = run_tool(rocm, "--showmeminfo", "vram")
+        used = total = None
+        for match in re.finditer(r"VRAM Total (Used )?Memory \(B\):\s*(\d+)", text):
+            if match.group(1):
+                used = int(match.group(2))
+            else:
+                total = int(match.group(2))
+        if used is not None:
+            return used, total
+    nvidia = shutil.which("nvidia-smi")
+    if nvidia:
+        text = run_tool(nvidia, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits")
+        match = re.search(r"(\d+),\s*(\d+)", text)
+        if match:  # MiB
+            return int(match.group(1)) * 1024 ** 2, int(match.group(2)) * 1024 ** 2
+    return None
+
+
+def run_tool(program, *args):
+    try:
+        return subprocess.run([program, *args], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def gib(value):
+    return f"{value / (1024 ** 3):.2f} GiB" if value is not None else "?"
+
+
+def snapshot(table=None):
+    mem = meminfo()
+    vram = vram_used()
+    groups = server_groups(table)
+    return {"mem_available": mem.get("MemAvailable"), "mem_total": mem.get("MemTotal"),
+            "server_groups": len(groups), "orphan_engines": len(orphan_engines(table)),
+            "groups": [{"pid": g["pid"], "members": g["members"], "profile": g["profile"],
+                        "port": g["port"], "rss": g["rss"]} for g in groups],
+            "vram_used": vram[0] if vram else None, "vram_total": vram[1] if vram else None}
+
+
+def api_post(listen, path, timeout=600):
+    request = urllib.request.Request(f"http://{listen}{path}", method="POST", data=b"")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read().decode("utf-8", "replace").strip()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace").strip()
+    except (urllib.error.URLError, OSError) as exc:
+        return None, str(exc)
+
+
+def build(swap, config_path, listen, profiles_, groups, by_profile, leftovers, table):
+    resident = []
+    for mid, spec in profiles_.items():
+        group = by_profile.get(mid)
+        entry = {"id": mid, "name": spec["name"], "server": spec["server"], "proxy": spec["proxy"],
+                 "resident": group is not None, "run_config": spec["run_config"],
+                 "unload_timeout": spec["unload_timeout"],
+                 "model_name": model_name(spec["run_config"]) if spec["run_config"] else None}
+        if group:
+            entry.update({"pid": group["pid"], "engine_pid": group.get("engine"), "port": group["port"],
+                          "rss": group["rss"], "seconds_up": process_age(group["pid"])})
+        resident.append(entry)
+    return {"swap": {"pid": swap["pid"], "config": str(config_path), "listen": listen},
+            "profiles": resident, "resident": [e for e in resident if e["resident"]],
+            "resident_ids": [e["id"] for e in resident if e["resident"]],
+            "orphan_engines": leftovers,
+            "before_pids": {pid for group in groups for pid in group["members"]},
+            "before": snapshot(table)}
+
+
+def do_unload(listen, targets, profiles_, report, args):
+    out = {"requested": list(targets), "calls": [], "failed": [], "skipped": []}
+    for mid in list(targets):
+        if mid not in report["resident_ids"]:
+            out["skipped"].append(mid)           # llama-swap answers 200 to unloading an idle model:
+            targets.remove(mid)                   # nothing was launched, so an idle id is not a target
+    blanket = not args.id and not args.keep and not out["skipped"]
+    if targets or blanket:
+        for attempt in range(2):
+            if blanket and attempt == 0:
+                status, body = api_post(listen, "/api/models/unload")
+                out["calls"].append({"path": "/api/models/unload", "status": status, "body": body[:120]})
+                if status is None:
+                    die(4, f"the swap API at {listen} did not answer: {body}")
+                if status == 200:
+                    break
+                continue                          # a refused blanket call: fall back to per-id calls
+            for mid in targets:
+                status, body = api_post(listen, f"/api/models/unload/{mid}")
+                out["calls"].append({"path": f"/api/models/unload/{mid}", "status": status,
+                                     "body": body[:120]})
+                if status is None:
+                    die(4, f"the swap API at {listen} did not answer: {body}")
+                if status != 200:
+                    out["failed"].append({"id": mid, "status": status, "body": body[:120]})
+            break
+    if not targets and not blanket and not out["skipped"]:
+        out["skipped"] = ["nothing resident to unload"]
+    wait_until_gone(args.wait, report["before_pids"])
+    return out
+
+
+def wait_until_gone(seconds, before_pids):
+    """The unload request already blocks until llama-swap stopped the processes (router/base.go
+    sendUnload waits on the scheduler), but an engine holding tens of GB of pinned memory can take a
+    few more seconds to leave the process table: wait for exactly the PIDs we spoke about, bounded.
+    A server with a NEW pid is not a failed unload — something asked for that model again and the swap
+    swapped it back in."""
+    deadline = time.time() + max(0.0, seconds)
+    while True:
+        live = {pid for group in server_groups() for pid in group["members"]}
+        if not (live & before_pids):
+            return 0
+        if time.time() >= deadline:
+            return len(live & before_pids)
+        time.sleep(2.0)
+
+
+def run_cleanup(config_path):
+    """The model server's own sweep of the processes its lost hosts left (never an owned running
+    instance). Opt-in, and it only runs where that command exists."""
+    found = shutil.which("strata")
+    if not found and config_path:
+        macro = (read_yaml(config_path) or {}).get("macros", {}).get("STRATA_SERVE")
+        found = str(macro).split()[0] if macro else None
+    if not found or not Path(found).exists():
+        return {"skipped": "no model-server command found to run cleanup with"}
+    try:
+        done = subprocess.run([found, "runtime", "cleanup"], capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"error": str(exc)}
+    return {"exit": done.returncode, "out": done.stdout.strip(), "err": done.stderr.strip()}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="llama-swap-unload",
+        description="unload every model llama-swap is holding, so a heavy run gets the card and the "
+                    "RAM. Read-only unless you ask for the unload.",
+    )
+    parser.add_argument("--status", action="store_true",
+                        help="list the swap's profiles and what is resident now (default)")
+    parser.add_argument("--unload", action="store_true",
+                        help="POST the unload: everything resident, or only --id's")
+    parser.add_argument("--id", action="append", default=[], metavar="ID",
+                        help="unload only this model id (repeat); implies --unload")
+    parser.add_argument("--keep", action="append", default=[], metavar="ID",
+                        help="with a full unload: everything resident except these ids")
+    parser.add_argument("--sweep-leftovers", action="store_true",
+                        help="after the unload, run the model server's own cleanup for engines a "
+                             "crashed host left (strata: `runtime cleanup`)")
+    parser.add_argument("--config", metavar="PATH",
+                        help="the swap config (default: the running llama-swap's own --config)")
+    parser.add_argument("--listen", metavar="HOST:PORT",
+                        help="the swap address (default: the running llama-swap's own --listen)")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--wait", type=float, default=45.0, metavar="SECONDS",
+                        help="how long to wait for the processes to leave after the unload (default 45)")
+    args = parser.parse_args(argv)
+
+    table = proc_table()
+    swaps = find_swap(table)
+    if not swaps:
+        die(5, "no running llama-swap found: nothing here owns a model server, so there is nothing to unload")
+    swap = swaps[0]
+    config_path = args.config or swap["config"]
+    listen = args.listen or swap["listen"]
+    if config_path is None:
+        die(2, "the running llama-swap names no --config file; pass --config PATH")
+    if listen is None:
+        die(2, "the running llama-swap names no --listen address; pass --listen HOST:PORT")
+
+    config = read_yaml(config_path)
+    if not config:
+        die(2, f"{config_path} has no models section, or PyYAML is not installed to read it")
+    profiles_ = profiles(config)
+    groups = server_groups(table)
+    by_profile = {}
+    for group in groups:
+        for mid, spec in profiles_.items():
+            if spec["run_config"] and group["profile"] and same_path(spec["run_config"], group["profile"]):
+                by_profile[mid] = group
+    resident_pids = {pid for group in groups for pid in group["members"]}
+    leftovers = [pid for pid in orphan_engines(table) if pid not in resident_pids]
+
+    report = build(swap, config_path, listen, profiles_, groups, by_profile, leftovers, table)
+    report["json"] = bool(args.json)
+
+    if args.id and not args.unload:
+        args.unload = True
+    if args.unload:
+        report["after"] = None
+        unknown = [mid for mid in args.id if mid not in profiles_]
+        if unknown:
+            die(2, f"no model '{unknown[0]}' in {config_path}. Ids: {', '.join(profiles_)}")
+        if args.id and args.keep:
+            die(2, "--keep is for a full unload; with --id the targets are already named")
+        targets = args.id or [mid for mid in report["resident_ids"] if mid not in args.keep]
+        report["unload"] = do_unload(listen, targets, profiles_, report, args)
+        if args.sweep_leftovers:
+            report["cleanup"] = run_cleanup(config_path)
+        after = report["after"] = snapshot()
+        live_pids = {pid for group in after["groups"] for pid in group["members"]}
+        report["stuck_pids"] = sorted(report["before_pids"] & live_pids)
+        report["relaunched_pids"] = sorted(live_pids - report["before_pids"])
+        if not args.json:
+            print_unload(report)
+        exit_clean(report, 3 if report["stuck_pids"] or report["unload"]["failed"] else 0)
+    if not args.json:
+        print_status(report)
+    exit_clean(report, 0)
+
+
+def line(label, value):
+    print(f"  {label:<26} {value}")
+
+
+def print_status(report):
+    swap = report["swap"]
+    print(f"llama-swap pid {swap['pid']} on {swap['listen']}, config {swap['config']}")
+    before = report["before"]
+    print(f"resident now: {len(report['resident'])} model(s), {len(report['orphan_engines'])} orphan engine(s)")
+    for entry in report["profiles"]:
+        tag = "server" if entry["server"] else ("proxy" if entry["proxy"] else "other")
+        if entry["resident"]:
+            engine = f" engine {entry['engine_pid']}" if entry.get("engine_pid") else ""
+            print(f"  {entry['id']:<32} {tag:<7} UP  pid {entry['pid']}{engine} port {entry.get('port')} "
+                  f"rss {gib(entry.get('rss'))} up {entry.get('seconds_up')}s "
+                  f"unloadTimeout {entry['unload_timeout']}s")
+        else:
+            print(f"  {entry['id']:<32} {tag:<7} idle")
+    line("MemAvailable", gib(before["mem_available"]))
+    line("VRAM used", f"{gib(before['vram_used'])} of {gib(before['vram_total'])}"
+         if before["vram_used"] is not None else "no rocm-smi or nvidia-smi here")
+    print("  unload with: llama-swap-unload --unload   (everything resident, subagent pools included; "
+          "llama-swap reloads a model on its next request)")
+
+
+def print_unload(report):
+    for call in report["unload"]["calls"]:
+        print(f"  POST {call['path']} -> {call['status']} {call['body']}")
+    if report["unload"]["skipped"]:
+        print(f"  idle, not touched: {', '.join(report['unload']['skipped'])} "
+              "(llama-swap answers 200 to unloading a model that is not loaded)")
+    for failed in report["unload"]["failed"]:
+        print(f"  [X] {failed['id']}: HTTP {failed['status']} {failed['body']}")
+    cleanup = report.get("cleanup")
+    if cleanup:
+        print(f"  leftover sweep: {cleanup.get('out') or cleanup.get('skipped') or cleanup.get('error')}")
+    after, before = report["after"], report["before"]
+    line("model servers after", after["server_groups"])
+    line("MemAvailable", f"{gib(before['mem_available'])} -> {gib(after['mem_available'])}")
+    if after["vram_used"] is not None and before["vram_used"] is not None:
+        line("VRAM used", f"{gib(before['vram_used'])} -> {gib(after['vram_used'])} of {gib(after['vram_total'])}")
+    if report["stuck_pids"]:
+        print("  [X] never stopped: " + ", ".join(f"pid {pid}" for pid in report["stuck_pids"]))
+    if report["relaunched_pids"]:
+        print("  note: a server with a NEW pid is up after the unload - something asked for that model "
+              "again and llama-swap swapped it back in (a session's own model does exactly that). "
+              "Not a failure: the unload landed and the reload is a fresh load.")
+
+
+def exit_clean(report, code):
+    if report.get("json"):
+        print(json.dumps({k: v for k, v in report.items() if k != "json"}, ensure_ascii=False, default=sorted))
+    sys.exit(code)
+
+
+def die(code, message):
+    print(f"llama-swap-unload: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
