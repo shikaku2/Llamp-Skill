@@ -71,7 +71,7 @@ BIN = os.environ.get("LLAMA_SWAP_UNLOAD") or shutil.which("llama-swap-unload") o
 SERVER_PY = ["/opt/app/control/python/bin/python3.12", "/opt/app/control/serve/server.py",
              "--engine", "engine-name", "--config", "/state/launch/a.json", "--host", "127.0.0.1",
              "--port", "5906"]
-SERVER_CLI = ["/home/u/.local/bin/launcher", "serve", "--profile", "/state/launch/a.json", "--port", "5906"]
+SERVER_CLI = ["/opt/bin/launcher", "serve", "--profile", "/state/launch/a.json", "--port", "5906"]
 ENGINE = ["/opt/app/engine/9.9.9/launcher", "--serve", "--pack", "/models/packs/a", "--native",
           "/m/a.gguf", "--expert-cache", "auto", "--vram-reserve-mib", "2048"]
 SWAP = ["/usr/bin/llama-swap", "-watch-config", "--config", "/etc/swap.yaml", "--listen", "127.0.0.1:11434"]
@@ -82,8 +82,8 @@ LLAMA = ["/build/bin/llama-server", "--port", "5901", "--model", "/models/B.gguf
 CONFIG = """
 macros:
   CFG_ROOT: /state/launch
-  SERVE: /home/u/.local/bin/launcher serve
-  REPAIR: /home/u/.local/bin/cfg-repair --fix
+  SERVE: /opt/bin/launcher serve
+  REPAIR: /opt/bin/cfg-repair --fix
 models:
   "model-a":
     macros:

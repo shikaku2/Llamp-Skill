@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""tmon — pytest with pytest-testmon's affected-test selection, in a uv environment
+that uv assembles per invocation and deletes at exit: nothing persists in your project.
+
+Selection model (upstream pytest-testmon): .testmondata records the code blocks each
+test executed. A test re-runs when a block it depends on changed, when it is new, and
+when it failed last time. Select first, parallelize only what selection leaves.
+
+Environment: `uv run --no-project --with <each line of venvs/tmon.uv.lock>`, so the
+lock travels and the environment never does (venvs/README.md rule 6). uv's env is a
+~30 KB shim whose site-packages points into its content-addressed store: packages are
+paid for once, per-run cost is ~0.1 s, `--offline` works once cached.
+
+Exit: 0 tests passed · 1 tests failed (pytest's own code) · 2 cannot run
+      (uv missing, lock missing, bad dir, bad flags)
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LOCK = os.path.join(HERE, os.pardir, "venvs", "tmon.uv.lock")
+
+MODES = {
+    "testmon": ["--testmon"],
+    "all": ["--no-testmon"],
+    "reorder": ["--testmon-noselect"],
+    "forceselect": ["--testmon-forceselect"],
+}
+
+# Printed inside the uv environment, where pytest/coverage/testmon are importable.
+LAUNCH = (
+    "import sys, pytest, coverage, testmon;"
+    "print('tmon: python', sys.version.split()[0],"
+    "'pytest', pytest.__version__, 'coverage', coverage.__version__,"
+    "'testmon', getattr(testmon, 'TESTMON_VERSION', '?'));"
+    "sys.exit(pytest.main(sys.argv[1:]))"
+)
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="tmon",
+        description=__doc__.splitlines()[0],
+        epilog=(
+            "Anything tmon does not recognize goes to pytest: put pytest's own -p, -C, -k, -m, -x, -n\n"
+            "after a literal -- to force the passthrough (tmon owns -p for the interpreter, -C for the\n"
+            "directory). Default mode is selection: the first run builds .testmondata, later runs\n"
+            "execute only the tests whose recorded code blocks changed, plus new and failing tests.\n"
+            "Selection is OBSERVED coverage, not a call graph: run --all (as CI does) periodically."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("-C", "--dir", default=".", metavar="DIR", help="project directory to test")
+    p.add_argument(
+        "-p",
+        "--python",
+        default="",
+        metavar="VERSION",
+        help="interpreter for uv to resolve, e.g. -p 3.14. Default: uv picks (honouring DIR/.python-version) "
+        "and may use a uv-managed CPython, not the system one. Naming a SYSTEM interpreter brings that "
+        "interpreter's system site-packages - and its distro pytest plugins - into the run.",
+    )
+    p.add_argument(
+        "--project-env",
+        action="store_true",
+        help="let uv use DIR's project environment (creates/syncs DIR/.venv and installs the project's own "
+        "dependencies); default --no-project keeps the environment ephemeral and writes nothing in DIR",
+    )
+    p.add_argument("--offline", action="store_true", help="resolve only from uv's cache")
+    p.add_argument("--pin", default="", metavar="SPEC", help="one extra requirement, e.g --pin 'pytest==9.2.0'")
+    p.add_argument("--unpin", action="store_true", help="ignore the lock: newest of everything")
+    p.add_argument("--all", action="store_true", help="run every test (--no-testmon): the 'must run all' mode")
+    p.add_argument("--reorder", action="store_true", help="run every test, likely-failing first (--testmon-noselect)")
+    p.add_argument(
+        "--forceselect", action="store_true", help="select by change AND by -k/-m selectors (--testmon-forceselect)"
+    )
+    p.add_argument(
+        "--env",
+        default="",
+        metavar="EXPR",
+        help="separate coverage data per environment expression (--testmon-env), e.g. one source serving "
+        "several settings",
+    )
+    p.add_argument("--dry-run", action="store_true", help="print the command and exit 0 (writes nothing)")
+    p.add_argument("pytest_args", nargs=argparse.REMAINDER, help="passed through to pytest")
+    # Anything tmon does not recognize is pytest's: -q, -k, -x, -n 8, --cov, a plugin's own -p ...
+    ns, unknown = p.parse_known_args(argv)
+    ns.pytest_args = list(ns.pytest_args) + unknown
+    return ns
+
+
+def lock_requirements(path: str) -> list[str]:
+    reqs = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.split("#")[0].strip()
+            if line:
+                reqs.append(line)
+    if not reqs:
+        raise SystemExit(f"tmon: lock is empty: {path}")
+    return reqs
+
+
+def main(argv: list[str] | None = None) -> int:
+    ns = parse(sys.argv[1:] if argv is None else argv)
+
+    mode = "testmon"
+    for name in ("all", "reorder", "forceselect"):
+        if getattr(ns, name):
+            if mode != "testmon":
+                print("tmon: --all/--reorder/--forceselect are one mode, pick one", file=sys.stderr)
+                return 2
+            mode = name
+
+    if shutil.which("uv") is None:
+        print("tmon: uv not found on PATH (https://docs.astral.sh/uv/)", file=sys.stderr)
+        return 2
+    if not os.path.isdir(ns.dir):
+        print(f"tmon: no such directory: {ns.dir}", file=sys.stderr)
+        return 2
+
+    reqs: list[str] = []
+    if not ns.unpin:
+        if not os.path.exists(LOCK):
+            print(f"tmon: lock not found: {os.path.normpath(LOCK)}", file=sys.stderr)
+            return 2
+        reqs = lock_requirements(LOCK)
+    if ns.pin:
+        reqs.append(ns.pin)
+
+    cmd = ["uv", "run"]
+    if not ns.project_env:
+        cmd.append("--no-project")
+    for r in reqs:
+        cmd += ["--with", r]
+    if ns.python:
+        cmd += ["--python", ns.python]
+    if ns.offline:
+        cmd.append("--offline")
+    cmd += ["python", "-c", LAUNCH]
+    cmd += MODES[mode]
+    if ns.env:
+        cmd += ["--testmon-env", ns.env]
+    cmd += list(ns.pytest_args)
+
+    if ns.dry_run:
+        print(" ".join(repr(x) if " " in x or x == "" else x for x in cmd))
+        return 0
+    try:
+        return subprocess.run(cmd, cwd=os.path.abspath(ns.dir)).returncode
+    except OSError as exc:  # pragma: no cover - uv vanished mid-call
+        print(f"tmon: cannot run: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

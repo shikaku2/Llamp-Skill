@@ -80,7 +80,7 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 
 ### unittest-parallel
 - what: runs Python test modules in parallel worker processes: about 2x faster than serial on suites of more than one module
-- when: running the unit tests of any Python project; before hand-writing a shell loop or a make target to fan tests out
+- when: running the unit tests of any Python project; before hand-writing a shell loop or a make target to fan tests out; **prefer `tmon` first on a pytest project** — select the tests the change can affect, then fan out only what selection leaves — and keep this entry for the runs that must take the whole suite
 - bin: ~/.local/bin/unittest-parallel
 - selftest: selftests/unittest-parallel.py
 - tier: measured
@@ -88,6 +88,17 @@ a failing probe is reported as **STALE** and the entry must not be trusted until
 - updated: 2026-11-30T20:07:22
 - bin-external: true
 
+
+### tmon
+- what: runs pytest with pytest-testmon's affected-test selection inside a uv environment assembled per invocation — `.testmondata` records which code blocks each test executed, so a change re-runs only the tests whose recorded blocks changed, plus every new test and every test that failed last time; `--all` runs everything, `--reorder` runs everything likely-to-fail-first, `--forceselect` combines selection with `-k`/`-m`, `--env EXPR` keeps several environments in one database, `--dry-run` prints the command, `--offline` resolves from cache, and the requirements come from `venvs/tmon.uv.lock`
+- when: **before parallelizing a Python suite — select first, parallelize only what selection leaves** (see `unittest-parallel`); on any pytest suite where re-running everything costs more than maintaining a dependency database; before hand-writing a change→test map, an mtime-based runner, or a "which tests does this diff touch" script
+- bin: bin/tmon
+- env: uv, and **no venv in the project** — `uv run --no-project --with <each line of venvs/tmon.uv.lock>`; the lock travels, the environment never does (venvs/README.md rule 6)
+- selftest: selftests/tmon.py
+- tier: measured
+- notes: The uv environment is a ~30 KB shim created per run and deleted at exit, whose site-packages points into uv's content-addressed store, so the package content is paid for once (measured 2026-12-13: 7.9 MB unpacked for pytest + coverage + pytest-testmon, per-run overhead ~0.1 s, `uv run --offline` works once cached). `--no-project` is the DEFAULT for a reason measured on a fixture that HAS a `pyproject.toml`: plain `uv run` in a project creates and syncs `.venv` there (that is `--project-env`, the mode to use when the project's own dependencies are needed). Interpreter: uv's default is a managed CPython and is hermetic — the probe asserts `plugins: testmon-2.4.2` and nothing else; `-p <version>` naming a SYSTEM interpreter brings that interpreter's system site-packages along, so distro pytest plugins (typeguard, hypothesis, pytest-cov, asyncio, mock — measured list) silently join the run: pin with `-p` only when that is what you want, and read the header line the bin prints. Selection is *observed* coverage, not a call graph: dynamic dispatch, config, and time/env inputs can under-select, so run `--all` (CI does, on every push) and treat a green selection run as "the tests that changed dependencies", not "the suite is green". `.testmondata` is per directory (sqlite: file/fingerprint/test/metadata tables; `metadata` carries `tests_all`/`tests_saved`/`time_all`/`time_saved`, which is where the savings number comes from). Upstream 2.4.2 declares `pytest>=5,<10`, `coverage>=6,<8`. Flags map 1:1 onto upstream's `--testmon`, `--testmon-noselect`, `--testmon-forceselect`, `--no-testmon`, `--testmon-env`; the cloud mode (`--tmnet`) is deliberately not wrapped. The bin is stdlib Python. Exit: 0 tests passed · 1 tests failed (pytest's own code) · 2 cannot run (no uv, no lock, bad dir, bad flags). The probe measures what selection *executed* by parsing pytest's `-v` PASSED/FAILED lines — testmon deselects by dropping collected items, so pytest's summary never prints "deselected" and a summary-count assertion would be a false probe
+- updated: 2026-12-13T00:00:00
+- bin-external: false
 
 ### token-battery
 - what: measures what a lane is worth — runs one task four ways in isolated headless OpenCode sessions (no lane at all; a lane missing the program AND its binary; a lane at a commit missing the feature; the lane as it is) and reads each run's billed tokens out of that run's own session DB, then grades each answer's whole published text against ground truth: prompt-side vs billed tokens, bins run vs bins read vs scripts derived, and a savings ratio against the no-lane control

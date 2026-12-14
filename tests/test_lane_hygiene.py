@@ -107,6 +107,15 @@ class TestEntryFields(unittest.TestCase):
                 st, resolved = self.li._probe(raw, str(INDEX))
                 self.assertTrue(self.li.good(st), f"{e['name']}: {key} is {st} ({resolved})")
 
+    def test_no_index_path_is_markdown_escaped(self):
+        """`scripts/cpt\\_lint.py` is a markdown escape, not a file name: `_probe` refuses any path
+        containing a backslash, so an entry written that way is permanently BROKEN and reads as a
+        missing program. Paths in `llamp.md` are literal."""
+        for e in self.es:
+            for key in ("bin", "selftest"):
+                raw = (e.get(key) or "").strip()
+                self.assertNotIn("\\", raw, f"{e['name']}: {key} {raw!r} is escaped, not a path")
+
     def test_declared_selftests_are_the_lane_own_copies(self):
         """A probe path is index-relative, so a clone probes its own checkout: assert that shape
         rather than trusting the docs to say it."""

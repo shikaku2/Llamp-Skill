@@ -1,0 +1,12 @@
+# tmon's environment, as a lock. The lock travels; the environment never does.
+#
+# tmon does NOT build a venv: it runs `uv run --no-project --with <each line below>`
+# so uv assembles an ephemeral environment per invocation (a ~30 KB shim whose
+# site-packages points into uv's content-addressed store) and deletes it on exit.
+# Packages are paid for once, in uv's own cache. See venvs/README.md rule 6.
+#
+# Pins are the versions the lane measured. Widening one is a version bump for the
+# entry and needs a probe run before the entry is trusted again.
+pytest-testmon==2.4.2
+pytest>=9,<10
+coverage>=7,<8

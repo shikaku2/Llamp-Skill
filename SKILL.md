@@ -101,6 +101,17 @@ One `### name` section, one field per line. Keep the field names exactly:
     exception: a program whose canonical home is another repo is *pointed at in place* (`bin-external:
     true`) and never copied, because a copy forks the upstream's fixes. Same for the index — edit a real
     file per lane, so a private full list is never silently the skeleton a symlink happens to name.
+ 5c. **A uv-ephemeral entry needs a lock and no venv:** `venvs/<name>.uv.lock` plus an `env:` note
+    that *states* the command (`uv run --no-project --with <each line of the lock> …`). uv builds
+    the environment per invocation in its own cache and deletes it at exit — a ~30 KB shim whose
+    site-packages points into uv's content-addressed store, so package content is paid once and
+    each run costs ~0.1 s (measured 2026-12-13, `tmon`). Two decisions the entry must declare,
+    because uv makes them silently: `--no-project` (plain `uv run` in a directory with a
+    `pyproject.toml` creates and syncs `.venv` *there*), and the interpreter (uv's managed default
+    is hermetic; `--python <version>` takes the system interpreter *with its system site-packages*,
+    so distro plugins join the run). Print both on every run, and probe the hermetic case.
+    `llamp-index envs` looks for `<name>` + `<name>.lock` pairs, so "no venv" for such an entry is
+    correct. Details: `venvs/README.md` rule 6.
 6. **Tiers:** `unreviewed` (swept out of scratch, a machine registered it at your click) →
    `attested` (used once, by me) → `measured` (its selftest passes today) →
    `closed-form` (the rule is stated, inputs and units pinned). Widening a bin's parameters is a
