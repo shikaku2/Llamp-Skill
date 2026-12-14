@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""blockpatch: make or apply a whole-block byte patch between two large files.
+
+Format (blockpatch v2), a stream of records, one per block of the target file:
+    marker byte 0x01               the block is identical to the source's; no payload
+    marker byte 0x00 + payload     the payload bytes replace the source's block
+                                   (payload length = block size, except the last block,
+                                    which is as long as the target file is long)
+
+Unambiguous by construction: the marker is always the first byte of a record, and a
+0x00 payload can begin with any byte without confusing the reader.
+
+    blockpatch.py make   <source> <target> <patch> [--block 1048576] [--sha256]
+    blockpatch.py apply  <source> <patch> <out>    [--sha256]
+    blockpatch.py apply  <file>   <patch> <file>   [--sha256] --in-place
+
+`apply` reads the source, writes `out` (or patches `out` in place with --in-place:
+the file is opened without truncation and only the changed blocks are written), and
+prints a summary.  With --sha256 it prints the sha256 of both the source and the
+result — the whole-file hash of the result is the proof that the patch was applied
+to exactly the right file.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sys
+
+BLK = 1 << 20
+MARK_SAME = b"\x01"
+MARK_NEW = b"\x00"
+
+
+def blocks(n: int, blk: int) -> int:
+    return -(-n // blk) if n else 0
+
+
+def make(src_path: str, tgt_path: str, patch_path: str, blk: int, do_sha: bool) -> None:
+    src_size = os.path.getsize(src_path)
+    tgt_size = os.path.getsize(tgt_path)
+    if src_size != tgt_size:
+        sys.exit(f"source is {src_size} bytes, target {tgt_size}: block patches need equal sizes")
+    n = blocks(tgt_size, blk)
+    same = diff = 0
+    sha_src = hashlib.sha256() if do_sha else None
+    sha_tgt = hashlib.sha256() if do_sha else None
+    with open(src_path, "rb") as fs, open(tgt_path, "rb") as ft, open(patch_path, "wb") as fp:
+        for i in range(n):
+            a = fs.read(blk)
+            b = ft.read(blk)
+            if sha_src:
+                sha_src.update(a)
+            if sha_tgt:
+                sha_tgt.update(b)
+            if a == b:
+                fp.write(MARK_SAME)
+                same += 1
+            else:
+                fp.write(MARK_NEW)
+                fp.write(b)
+                diff += 1
+            if (i + 1) % 8192 == 0:
+                print(f"\r{i + 1}/{n} blocks  {same} identical {diff} changed", end="", flush=True)
+    print(f"\r{n} blocks  {same} identical {diff} changed   patch = {os.path.getsize(patch_path)} bytes")
+    if sha_src:
+        print(f"source sha256: {sha_src.hexdigest()}")
+        print(f"target sha256: {sha_tgt.hexdigest()}")
+
+
+def apply(src_path: str, patch_path: str, out_path: str, blk: int, do_sha: bool, in_place: bool) -> None:
+    src_size = os.path.getsize(src_path)
+    n = blocks(src_size, blk)
+    same = diff = 0
+    sha_out = hashlib.sha256() if do_sha else None
+    sha_src = hashlib.sha256() if do_sha else None
+    if in_place:
+        # r+b: no truncation, so reading forward while writing behind is safe — a changed
+        # block's payload replaces exactly the bytes just read, same length.  The result is
+        # the file itself: hash it afterwards by reading it whole.
+        fo = fs = open(src_path, "r+b")
+        fp = open(patch_path, "rb")
+    else:
+        try:
+            same = os.path.samefile(src_path, out_path)
+        except OSError:
+            same = False                       # out does not exist yet: a fresh file, fine
+        if same:
+            sys.exit("source and output are the same file; use --in-place (writes in place without truncating)")
+        fs = open(src_path, "rb")
+        fo = open(out_path, "wb")
+        fp = open(patch_path, "rb")
+    with fs, fo, fp:
+        for i in range(n):
+            a = fs.read(blk)                   # one sequential read of the source, always
+            if len(a) < blk and i != n - 1:
+                sys.exit(f"block {i}: the source ended early")
+            marker = fp.read(1)
+            if marker == MARK_SAME:
+                data, same = a, same + 1
+            elif marker == MARK_NEW:
+                data = fp.read(len(a))         # payload replaces exactly this block's bytes
+                if len(data) != len(a):
+                    sys.exit(f"block {i}: the patch gives {len(data)} bytes where the file has {len(a)}")
+                diff += 1
+            else:
+                sys.exit(f"block {i}: no marker byte (got {marker!r}) — not a blockpatch v2 stream")
+            if in_place:                       # shared handle: a changed block writes behind the reader
+                if marker == MARK_NEW:
+                    fo.seek(i * blk)
+                    fo.write(data)
+                fo.seek((i + 1) * blk)         # return the shared handle to its sequential position
+            else:
+                fo.write(data)
+            if sha_src:
+                sha_src.update(a)
+            if sha_out:
+                sha_out.update(data)
+            if (i + 1) % 8192 == 0:
+                print(f"\r{i + 1}/{n} blocks  {same} copied {diff} patched", end="", flush=True)
+        fo.flush()
+    size = os.path.getsize(result := (src_path if in_place else out_path))
+    if size != src_size:
+        sys.exit(f"result is {size} bytes, source was {src_size}")
+    print(f"\r{n} blocks  {same} copied {diff} patched   result = {size} bytes")
+    if sha_src:
+        print(f"source sha256 (before patching): {sha_src.hexdigest()}")
+    if sha_out:
+        print(f"result sha256: {sha_out.hexdigest()}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("cmd", choices=["make", "apply"])
+    ap.add_argument("source")
+    ap.add_argument("second", help="target (make) or patch file (apply)")
+    ap.add_argument("third", help="patch file (make) or output file (apply)")
+    ap.add_argument("--block", type=int, default=BLK, help="block size in bytes (default 1 MiB)")
+    ap.add_argument("--sha256", action="store_true", help="hash the whole files while walking them")
+    ap.add_argument("--in-place", action="store_true", help="apply on the source itself (third path must equal the first)")
+    a = ap.parse_args()
+    if a.cmd == "make":
+        make(a.source, a.second, a.third, a.block, a.sha256)
+    else:
+        apply(a.source, a.second, a.third, a.block, a.sha256, a.in_place)
+
+
+if __name__ == "__main__":
+    main()
