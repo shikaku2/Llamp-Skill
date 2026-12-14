@@ -160,7 +160,11 @@ split, and `--json` prints full paths for each. Attribution
 - **`pending refresh / approve N / deny N / clear`** is the queue that UI or a human acts on. `refresh`
   is the scratch sweep written to `~/.agents/llamp/pending.json` (declines and already-indexed bins are
   filtered inside the sweep, so a refused script is never offered again and `review` cannot drift from
-  the queue). `approve N` registers row N at tier `unreviewed` — the `what` is the script's own doc line,
+  the queue). The sweep walks scratch like ripgrep walks a repo: a directory whose own files mark it a
+  project (a `.git` dir, or a `pyproject.toml` / `setup.py` / `package.json` manifest) folds to ONE
+  reported line with its script count, and generated dirs (`__pycache__`, `node_modules`, `venv*`,
+  `build`, `dist`) are never descended — a checkout dropped in scratch is noise, not work (measured:
+  one build dir produced 1720 of a 1768-row queue). `approve N` registers row N at tier `unreviewed` — the `what` is the script's own doc line,
   the `when` says where it was seen, and it REFUSES an `UPDATE`-verdict row with the `update --name …
   --bin …` command to run instead: extend a bin, do not fork it. `deny N` is a tombstone.
   A scratch script that NAMES a registered entry and predates its registration is reported

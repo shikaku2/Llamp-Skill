@@ -592,5 +592,86 @@ class TestCrossHarnessSeed(unittest.TestCase):
         self.assertNotIn("/tmp/proj/data.json", rows, "only .py/.sh are seed candidates")
 
 
+class TestScanScratchCheckouts(unittest.TestCase):
+    """A scratch sweep must see a VENDORED tree as ONE folded directory, not as its file count.
+
+    Measured bug: a tarball build of axolotl dropped into scratch generated 1720 of the 1768
+    rows in the live queue - the sweep was offering someone else's whole source tree as
+    "scripts that outlived their task". The fix prunes subtrees the way ripgrep, cloc, and
+    github-linguist's vendor.yml do: a directory carrying a `.git` dir or a project manifest
+    (pyproject.toml, setup.py, package.json, Cargo.toml, go.mod, ...) folds to ONE line with
+    its script count, and generated dirs (`__pycache__`, `node_modules`, `venv*`, `build`,
+    `dist`) are never descended into.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        s = root / "scratch"
+        s.mkdir(parents=True)
+        (s / "helper_task.py").write_text("# helper for a task\nimport sys\n", encoding="utf8")
+        # a checkout marked by its manifest
+        c = s / "proj-build"
+        (c / "app").mkdir(parents=True)
+        (c / "tests").mkdir()
+        (c / "pyproject.toml").write_text("[project]\nname = 'proj'\n", encoding="utf8")
+        (c / "app" / "main.py").write_text("def f():\n    return 1\n", encoding="utf8")
+        (c / "tests" / "test_main.py").write_text("def test_f():\n    assert True\n", encoding="utf8")
+        # a checkout marked only by its .git dir
+        g = s / "cloned"
+        (g / ".git").mkdir(parents=True)
+        (g / ".git" / "config").write_text("[core]\n", encoding="utf8")
+        (g / "deep.py").write_text("# deep\n", encoding="utf8")
+        # generated dirs: pruned - never offered, and not checkout-folded either
+        j = s / "work"
+        (j / "node_modules" / "pkg").mkdir(parents=True)
+        (j / "node_modules" / "pkg" / "index.py").write_text("X = 1\n", encoding="utf8")
+        (j / "__pycache__").mkdir()
+        (j / "__pycache__" / "gen.py").write_text("Y = 2\n", encoding="utf8")
+        (j / "run_task.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf8")
+        # a directory symlink must be reported once as a pointer, never walked twice
+        (s / "dirlink").symlink_to(j)
+        self.scratch, self.work = s, j
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_checkout_trees_are_folded_not_enumerated(self):
+        cands, fold = li.scan_scratch([self.scratch], [], [], "")
+        paths = {c["path"] for c in cands}
+        self.assertEqual(paths, {str(self.scratch / "helper_task.py"),
+                                 str(self.work / "run_task.sh")},
+                         f"the sweep offered: {sorted(paths)}")
+        counts = dict(fold["checkouts"])
+        self.assertEqual(set(counts), {str(self.scratch / "proj-build"),
+                                       str(self.scratch / "cloned")})
+        self.assertEqual(counts[str(self.scratch / "proj-build")], 2)  # main.py + test_main.py
+        self.assertEqual(counts[str(self.scratch / "cloned")], 1)      # deep.py, not .git/config
+
+    def test_generated_dirs_are_pruned_and_dir_links_folded_once(self):
+        cands, fold = li.scan_scratch([self.scratch], [], [], "")
+        self.assertTrue(all("node_modules" not in c["path"] and "__pycache__" not in c["path"]
+                            for c in cands), f"a generated dir leaked candidates: {cands}")
+        self.assertTrue(all("node_modules" not in d for d, _ in fold["checkouts"]),
+                        "a junk dir is not a checkout fold")
+        self.assertIn(str(self.scratch / "dirlink"), fold["links"])
+        # `work` sits under dirlink AND on its own path: run_task.sh must appear exactly once
+        self.assertEqual(sum(1 for c in cands if c["path"] == str(self.work / "run_task.sh")), 1)
+
+    def test_pending_refresh_reports_the_checkout_fold(self):
+        with tempfile.TemporaryDirectory() as td:
+            pend = Path(td) / "pending.json"
+            idx = Path(td) / "llamp.md"
+            idx.write_text("# llamp\n\n<!-- new entries go below this line -->\n", encoding="utf8")
+            r = run_cli("--index", str(idx), "pending", "refresh", "--pending", str(pend),
+                        "--dir", str(self.scratch))
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            self.assertIn("2 checkout tree(s) skipped whole (3 scripts of vendored source)",
+                          r.stdout)
+            store = json.loads(pend.read_text(encoding="utf8"))
+            self.assertEqual(len(store["candidates"]), 2)
+            self.assertEqual(len(store["folded"]["checkouts"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

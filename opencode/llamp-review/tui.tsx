@@ -153,10 +153,10 @@ const readQueue = (): { rows: Row[]; decl: number; gen: string; fold: number;
       decl: (q.declined ?? []).length,
       gen: q.generated ?? "",
       // what the sweep refused to count twice: symlinks, byte-identical copies of the same
-      // script, and copies of a registered bin / selftest / the lane's own source. Reported,
-      // never offered: they are noise about a checkout, not work for a human to click.
+      // script, copies of a registered bin / selftest / the lane's own source, and WHOLE
+      // checkout trees of vendored source (a repo dropped in scratch is noise, not work).
       fold: ((q.folded?.duplicates?.length ?? 0) + (q.folded?.already_indexed?.length ?? 0)
-             + (q.folded?.pointers?.length ?? 0)) || 0,
+             + (q.folded?.pointers?.length ?? 0) + (q.folded?.checkouts?.length ?? 0)) || 0,
       declined: (q.declined ?? []).map((d: any) => ({ path: d.path, when: d.when ?? "" })),
     }
   } catch {

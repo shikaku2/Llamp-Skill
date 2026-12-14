@@ -287,6 +287,9 @@ def cmd_review(a) -> int:
     if fold["links"]:
         print(f"POINTER   {len(fold['links'])} symlink(s) skipped (a link is a pointer, the file it"
               f" points at is judged once on its own path): {', '.join(fold['links'][:3])}")
+    for d, n in fold["checkouts"]:
+        print(f"CHECKOUT  {d}  - a project tree ({n} scripts) marked by .git/manifest: vendored"
+              f" source is not scratch work, the whole dir is skipped")
     for c in cands:
         print(f"{c['verdict']:6s} {c['path']}  ({c['size']} B, {c['mtime']})")
         print(f"      {c['doc'] or '(no docstring/leading comment)'}")
@@ -1537,18 +1540,37 @@ def scan_scratch(roots: list, es: list, declined: list, index_file: str = ""):
     other gate in this stack).
 
     Returns (candidates, fold) where `fold` reports what the sweep refused to count twice.
-    Two identities the PATH alone cannot see, both learned from a queue that filled with
-    copies of one lane (measured: 12 rows, all of them clones and symlink trees of the lane's
-    own files):
+    Three identities the PATH alone cannot see:
 
       * A SYMLINK is not a program. `rglob` yields it and `is_file()` follows it, so a tree of
         links into a checkout presents ONE file as many candidates. Links are skipped; the real
-        file is judged once, on its own path.
+        file is judged once, on its own path. Directory links are never recursed at all.
       * CONTENT is the identity that survives copying. `cp -r`, a worktree, or a PATH symlink
         leaves N paths for one script. Every hit is hashed: identical bytes yield ONE row (the
         NEWEST revision wins, so an edited copy is the one offered), and bytes identical to a
         registered entry's `bin` or `selftest` are ALREADY INDEXED, never offered.
+      * A CHECKOUT is not scratch work. A vendored tree dropped into scratch (tarball extract,
+        clone, `build/lib` copy) yields its WHOLE source tree as candidates — measured: one
+        axolotl build dir produced 1720 rows of a 1768-row queue. A directory whose own files
+        name it a project (a `.git` dir, or a manifest like `pyproject.toml` / `setup.py` /
+        `package.json` / `Cargo.toml` / `go.mod`) is skipped WHOLE, and its script count is
+        reported in the fold — the same subtree-pruning convention ripgrep, cloc, and
+        github-linguist's vendor.yml use. Junk dirs (`__pycache__`, `node_modules`, `venv*`,
+        `site-packages`, `build`, `dist`) are pruned the same way; their contents are generated,
+        not written by a task.
     """
+    JUNK_DIRS = {"__pycache__", ".git", ".hg", ".svn", "node_modules", "venvs", "venv",
+                 ".venv", "site-packages", "build", "dist"}
+    CHECKOUT_MARKERS = {"pyproject.toml", "setup.py", "setup.cfg", "package.json",
+                        "package-lock.json", "Cargo.toml", "go.mod", "pom.xml"}
+
+    def _tree_scripts(d: Path) -> int:
+        n = 0
+        for _, dns, fns in os.walk(str(d)):
+            dns[:] = [x for x in dns if x not in JUNK_DIRS]
+            n += sum(1 for x in fns if Path(x).suffix in (".py", ".sh"))
+        return n
+
     known, reg_hash = set(), {}
     for e in es:
         for key in ("bin", "selftest"):
@@ -1590,74 +1612,91 @@ def scan_scratch(roots: list, es: list, declined: list, index_file: str = ""):
                     reg_hash.setdefault(hashlib.sha256(data).hexdigest(),
                                         f"the lane's own {f.relative_to(home)}")
     dead = {d["path"] for d in declined} | known
-    links, indexed, dupes = [], [], []
+    links, indexed, dupes, checkouts = [], [], [], []
     by_digest = {}                      # content hash -> the candidate kept for those bytes
     for root in roots:
         if not root.is_dir():
             continue
-        for q in sorted(root.rglob("*")):
-            try:
-                if q.is_symlink():
-                    links.append(str(q))
+        for dirpath, dirnames, filenames in os.walk(str(root)):
+            dp = Path(dirpath)
+            vendored = ".git" in dirnames or any(f in CHECKOUT_MARKERS for f in filenames)
+            keep = []
+            for d in sorted(dirnames):
+                if (dp / d).is_symlink():
+                    links.append(str(dp / d))   # a directory link is a pointer: never recursed
+                elif d in JUNK_DIRS:
                     continue
-                if not q.is_file() or q.suffix not in (".py", ".sh") or q.stat().st_size > 400_000:
+                else:
+                    keep.append(d)
+            dirnames[:] = keep
+            if vendored:
+                checkouts.append((dirpath, _tree_scripts(dp)))
+                dirnames[:] = []        # skip the WHOLE tree: vendored source is not scratch work
+                continue
+            for fn in sorted(filenames):
+                q = dp / fn
+                try:
+                    if q.is_symlink():
+                        links.append(str(q))
+                        continue
+                    if not q.is_file() or q.suffix not in (".py", ".sh") or q.stat().st_size > 400_000:
+                        continue
+                    data = q.read_bytes()
+                    digest = hashlib.sha256(data).hexdigest()
+                except OSError:
                     continue
-                data = q.read_bytes()
-                digest = hashlib.sha256(data).hexdigest()
-            except OSError:
-                continue
-            if digest in reg_hash:      # the index already owns these exact bytes
-                indexed.append((str(q), reg_hash[digest]))
-                continue
-            try:
-                head = data[:4000].decode("utf-8", "ignore")
-            except Exception:
-                continue
-            if str(q) in dead or q.stem == "__pycache__":
-                continue
-            doc = _doc_of(head)
-            c_toks = set(toks(q.stem)) | set(toks(doc))
-            # key= only: comparing (score, entry) tuples directly raises TypeError when two
-            # entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
-            best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
-            mtime = q.stat().st_mtime
-            # A namesake match runs on the NAME, not the doc wording: `ksmprofit_v3.sh`
-            # says nothing that token-matches `ksm-profit`, yet it is obviously the same
-            # program - and whether it is an earlier draft (drop) or a later fork (extend)
-            # is decided by which one was registered later.
-            a_name = norm_name(q.stem)
-            namesake = None
-            for e in es:
-                b = norm_name(e.get("name", ""))
-                if b and (b in a_name or a_name in b):
-                    namesake = e
-                    break
-            if namesake is not None:
-                verdict = "SUPERSEDED" if entry_epoch(namesake) >= mtime else "UPDATE"
-                ent, sc = namesake, max(best[0], 3.0)
-            else:
-                ent = best[1] if best[0] >= 3.0 else None
-                verdict = "UPDATE" if best[0] >= 3.0 else "NEW"
-                sc = best[0]
-            cand = {"path": str(q), "stem": q.stem, "size": len(data),
-                    "mtime": time.strftime("%Y-%m-%d", time.localtime(mtime)), "doc": doc,
-                    "verdict": verdict,
-                    "overlap": (ent["name"] if ent else
-                                (best[1]["name"] if best[0] >= 2.0 else "")),
-                    "score": round(sc, 1), "_mt": mtime}
-            prev = by_digest.get(digest)
-            if prev is None:
-                by_digest[digest] = cand
-            else:   # same bytes under another name: keep the newer, report the other as folded
-                keep, drop = ((cand, prev) if cand["_mt"] > prev["_mt"] else (prev, cand))
-                dupes.append((drop["path"], keep["path"]))
-                by_digest[digest] = keep
+                if digest in reg_hash:  # the index already owns these exact bytes
+                    indexed.append((str(q), reg_hash[digest]))
+                    continue
+                try:
+                    head = data[:4000].decode("utf-8", "ignore")
+                except Exception:
+                    continue
+                if str(q) in dead:
+                    continue
+                doc = _doc_of(head)
+                c_toks = set(toks(q.stem)) | set(toks(doc))
+                # key= only: comparing (score, entry) tuples directly raises TypeError when two
+                # entries tie (measured: '>' not supported between instances of 'dict' and 'dict')
+                best = max(((score(e, c_toks), e) for e in es), key=lambda t: t[0], default=(0.0, None))
+                mtime = q.stat().st_mtime
+                # A namesake match runs on the NAME, not the doc wording: `ksmprofit_v3.sh`
+                # says nothing that token-matches `ksm-profit`, yet it is obviously the same
+                # program - and whether it is an earlier draft (drop) or a later fork (extend)
+                # is decided by which one was registered later.
+                a_name = norm_name(q.stem)
+                namesake = None
+                for e in es:
+                    b = norm_name(e.get("name", ""))
+                    if b and (b in a_name or a_name in b):
+                        namesake = e
+                        break
+                if namesake is not None:
+                    verdict = "SUPERSEDED" if entry_epoch(namesake) >= mtime else "UPDATE"
+                    ent, sc = namesake, max(best[0], 3.0)
+                else:
+                    ent = best[1] if best[0] >= 3.0 else None
+                    verdict = "UPDATE" if best[0] >= 3.0 else "NEW"
+                    sc = best[0]
+                cand = {"path": str(q), "stem": q.stem, "size": len(data),
+                        "mtime": time.strftime("%Y-%m-%d", time.localtime(mtime)), "doc": doc,
+                        "verdict": verdict,
+                        "overlap": (ent["name"] if ent else
+                                    (best[1]["name"] if best[0] >= 2.0 else "")),
+                        "score": round(sc, 1), "_mt": mtime}
+                prev = by_digest.get(digest)
+                if prev is None:
+                    by_digest[digest] = cand
+                else:   # same bytes under another name: keep the newer, report the other as folded
+                    keep_c, drop = ((cand, prev) if cand["_mt"] > prev["_mt"] else (prev, cand))
+                    dupes.append((drop["path"], keep_c["path"]))
+                    by_digest[digest] = keep_c
     out = []
     for c in by_digest.values():
         c.pop("_mt", None)
         out.append(c)
     out.sort(key=lambda c: -c["size"])
-    return out, {"links": links, "indexed": indexed, "duplicates": dupes}
+    return out, {"links": links, "indexed": indexed, "duplicates": dupes, "checkouts": checkouts}
 
 
 # --------------------------------------------------------------------------- pending
@@ -1725,9 +1764,9 @@ def cmd_pending(a) -> int:
         store["candidates"] = cands
         store["superseded"] = [{"path": c["path"], "as": c["overlap"]} for c in sup]
         store["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        _pending_save(p, store)
         store["folded"] = {"duplicates": fold["duplicates"], "already_indexed": fold["indexed"],
-                          "pointers": fold["links"]}
+                          "pointers": fold["links"], "checkouts": fold["checkouts"]}
+        _pending_save(p, store)
         bits = []
         if store.get("superseded"):
             bits.append(f"{len(store['superseded'])} superseded by an existing entry")
@@ -1737,6 +1776,11 @@ def cmd_pending(a) -> int:
             bits.append(f"{len(fold['indexed'])} byte-identical to a file the index already owns")
         if fold["links"]:
             bits.append(f"{len(fold['links'])} symlink(s) skipped (a pointer is not a program)")
+        if fold["checkouts"]:
+            n_scripts = sum(c[1] for c in fold["checkouts"])
+            bits.append(f"{len(fold['checkouts'])} checkout tree(s) skipped whole "
+                        f"({n_scripts} scripts of vendored source): "
+                        + ", ".join(f"{c[0]} ({c[1]})" for c in fold["checkouts"][:3]))
         print(f"{len(cands)} pending \u2013 {len(store.get('declined', []))} declined are skipped "
               f"for good" + (f"; {', '.join(bits)}" if bits else ""))
         _pending_print(store)
