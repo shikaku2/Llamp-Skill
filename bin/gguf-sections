@@ -168,6 +168,16 @@ from fractions import Fraction
 
 # Fallback snapshot of enum ggml_type (llama.cpp ggml/include/ggml.h, read 2026-11-29,
 # GGML_TYPE_COUNT = 44). Used only when ggml.h cannot be found.
+#
+# The TurboQuant-family entries at 44-53 are NOT STANDARD: they come from the
+# llama-cpp-turboquant forks (TheTom/nickistre/hyzlim, the WHT-rotation Lloyd-Max scheme),
+# spliced into the enum AFTER mainline GGML_TYPE_COUNT. They are experimental and their IDs are
+# fork-specific and subject to change -- different forks renumber the same scheme differently,
+# so these names are a best-effort hint for files with no readable ggml.h, not authoritative.
+# Note mainline already occupies 43 (F8_E4M3) while every 2-bit TurboQuant reuses 43, a real
+# collision, so 43 stays F8_E4M3 here. For an exact scan of a fork-built file, point
+# GGUF_SECTIONS_GGML_H / LLAMA_CPP_DIR at that fork's tree so enum AND geometry come from it.
+# IDs read from a Dec-2026 checkout of TheTom/llama-cpp-turboquant.
 GGML_TYPE_SNAPSHOT = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
     10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
@@ -175,6 +185,9 @@ GGML_TYPE_SNAPSHOT = {
     22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
     29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 40: "NVFP4",
     41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3",
+    # nonstandard TurboQuant-family types (see note above; subject to change)
+    44: "TURBO3_0", 45: "TQ3_1S", 46: "TQ4_1S", 47: "TURBO4_0",
+    51: "TURBO5_0", 52: "TURBO6_0", 53: "TQ3_4S",
 }
 
 # Ceiling on how many ggml.h files get parsed when none is named explicitly. It bounds the
