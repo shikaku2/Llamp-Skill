@@ -52,6 +52,35 @@ from pathlib import Path
 
 from importlib.machinery import SourceFileLoader
 
+# gguf-py is needed twice: as an independent WRITER of the fixtures and as an independent READER
+# of this tool's output — the whole point of item 2's claims is that a foreign implementation
+# validates the layout. If this interpreter lacks it, re-exec under one that has it: the lane's
+# own venvs first, then the common machine-local venv locations, in a bounded discovery. If none
+# is found, exit 2 — the runner's own contract maps that to "could not measure here", which is
+# the truth about the environment, not a drift verdict about the bin.
+try:
+    import gguf  # noqa: F401
+except ModuleNotFoundError:
+    import glob
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = glob.glob(os.path.join(here, "..", "venvs", "*", "bin", "python*"))
+    for pat in ("~/*venv*/bin/python*", "~/.venv*/bin/python*",
+                "~/.local/share/virtualenvs/*/bin/python*"):
+        cands.extend(glob.glob(os.path.expanduser(pat)))
+    for py in sorted(cands):
+        if not os.access(py, os.X_OK) or os.path.realpath(py) == os.path.realpath(sys.executable):
+            continue
+        try:
+            probe = subprocess.run([py, "-c", "import gguf"], capture_output=True, timeout=30)
+        except Exception:
+            continue
+        if probe.returncode == 0:
+            os.execv(py, [py, os.path.abspath(__file__)] + sys.argv[1:])
+    print("SKIP: selftest needs gguf-py (fixtures + independent reader); no interpreter on this "
+          "machine provides it — install it into the interpreter that runs llamp-index, or into a "
+          "venv that discovery can find (lane venvs/, ~/venv*/, ~/.venv*/)")
+    raise SystemExit(2)
+
 HERE = Path(__file__).resolve().parent
 BIN = HERE.parent / "bin" / "gguf-writer"
 SECTIONS = HERE.parent / "bin" / "gguf-sections"
