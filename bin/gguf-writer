@@ -30,6 +30,13 @@ not go through it.
   gguf-writer list SRC [PATTERN …]               the tensor table a script can consume
                                            (name, dtype, dims, elems, packed bytes, @file)
 
+Remote sources: SRC (and either merge side) may be an http(s):// address, or a comma-separated
+list of them for a split repo's shards. The header arrives as a growing window of Range GETs and
+tensor payloads are fetched by byte range — so `extract URL OUT blk.0.ssm_*` transfers only the
+tensors it names, and `merge LOCAL REMOTE --dry-run` computes a whole plan over gigabytes it
+never downloads. Hugging Face gated repos are served from the HF CLI's token cache (or HF_TOKEN),
+sent to huggingface.co and never to the CDN the redirect resolves to.
+
 Required metadata edits (the only automatic ones, and they are reported):
   * a KV key whose STRING-ARRAY entries are tensor names of the declaring file is a per-tensor
     property list — Agention's `prism.hadamard.weight_names` says "these tensors are stored in
@@ -55,12 +62,14 @@ earlier version did `open(path).read()` and swapped 90 GB.
 """
 import argparse
 import fnmatch
+import io
 import json
 import os
 import re
 import shutil
 import struct
 import sys
+import urllib.parse
 from importlib.machinery import SourceFileLoader
 
 # gguf-sections supplies the byte-accurate GGUF parser and the quant block-geometry table — it is
@@ -93,6 +102,88 @@ INT_TYPES = (KV_BOOL, KV_UINT8, KV_INT8, KV_UINT16, KV_INT16, KV_UINT32, KV_INT3
              KV_UINT64, KV_INT64)
 
 USAGE = __doc__
+
+
+# -------------------------------------------------------------------------------- remote sources
+# A URL is accepted wherever a FILE is (extract, merge, list). The layout comes from a growing
+# window of GET-Range reads — the same request shape gguf-sections uses to read remote anatomy
+# without transferring gigabytes — and payloads stream through RemoteFile: the copy loop seeks to
+# a tensor's byte range and reads exactly that, so `extract URL OUT blk.0.ssm_*` transfers the
+# tensors named and nothing else. That is the whole point of the patch: the 26 GB PLE table and a
+# 60 GB expert tower never cross the wire when you asked for one attention tensor.
+def is_url(x):
+    return x.startswith("http://") or x.startswith("https://")
+
+
+def hf_token():
+    """A hub token, if this machine has one: HF_TOKEN / HUGGING_FACE_HUB_TOKEN first, then the
+    HF CLI's own cache file. Gated repos 401 without it; public ones ignore it harmlessly."""
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not tok:
+        p = os.path.expanduser("~/.cache/huggingface/token")
+        if os.path.exists(p):
+            try:
+                tok = open(p).read().strip()
+            except OSError:
+                tok = None
+    return tok or None
+
+
+def auth_headers(url):
+    """Bearer header for the hub host only. The hub redirects range reads to its CDN, and a token
+    riding to whatever the redirect resolves to is a leak; the CDN answers fine without one. So
+    this is keyed on the REQUEST url's host, which is what the caller actually dials."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host == "huggingface.co" or host.endswith(".huggingface.co"):
+        tok = hf_token()
+        if tok:
+            return {"Authorization": f"Bearer {tok}"}
+    return {}
+
+
+class RemoteFile:
+    """seek()/read()/close() over HTTP Range requests — the interface build_model's copy loop
+    already speaks. Every read is one Range GET through gguf-sections' checked_range, so a short
+    or truncated answer is an error there, not a silent zero here, exactly as for a local file
+    that lies about its size."""
+
+    def __init__(self, url):
+        self.url, self.pos = url, 0
+        self.total = gs.http_head(url, headers=auth_headers(url))[0]
+
+    def seek(self, p):
+        self.pos = p
+
+    def tell(self):
+        return self.pos
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.total - self.pos
+        take = min(n, max(0, self.total - self.pos))
+        if take == 0:
+            return b""
+        return gs.http_range(self.url, self.pos, self.pos + take - 1, headers=auth_headers(self.url))
+
+
+def open_source(path):
+    """A local handle or a RemoteFile — one interface, so the copy loop is identical for both and
+    the byte-identity guarantee the selftest asserts holds for a remote source in the same terms."""
+    return RemoteFile(path) if is_url(path) else open(path, "rb")
+
+
+# First header window for a remote read, doubled until the account parses. A named constant so the
+# selftest can shrink it and prove the growth path with a fixture file instead of a 100 GB one.
+WINDOW0 = 1 << 20
 
 
 # ---------------------------------------------------------------- geometry / dtype
@@ -288,6 +379,14 @@ class Model:
 
     @staticmethod
     def _shard_paths(path):
+        if is_url(path):
+            # One URL, or a comma-separated set for a sharded remote repo (llama.cpp splits a
+            # model across files; each URL is read by header, and a tensor declared twice is
+            # still refused — the shards of a split are a disjoint union, not a merge).
+            urls = [u.strip() for u in path.split(",") if u.strip()]
+            if not urls:
+                raise SystemExit(f"{path}: no URL given")
+            return urls
         if os.path.isfile(path):
             with open(path, "rb") as f:
                 if f.read(4) != GGUF_MAGIC:
@@ -310,43 +409,67 @@ class Model:
         raise SystemExit(f"{path}: not a file or a directory")
 
     @staticmethod
-    def _read_header(path):
-        """Parse version, KV, tensor-info, alignment, data_start. Reads only the header region."""
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            if f.read(4) != GGUF_MAGIC:
-                raise SystemExit(f"{path}: not a GGUF")
-            version = struct.unpack("<I", f.read(4))[0]
-            if version not in (2, 3):
-                raise SystemExit(f"{path}: GGUF version {version} (this writer emits version 3)")
-            n_tensors = struct.unpack("<Q", f.read(8))[0]
-            n_kv = struct.unpack("<Q", f.read(8))[0]
-            kv = []
-            for _ in range(n_kv):
-                raw, klen = gs._read_string(f)
-                key = raw.decode("utf-8", "replace")
-                vtype = struct.unpack("<I", f.read(4))[0]
-                cost, value, et = read_value(f, vtype)
-                kv.append((key, vtype, et, value))
-            tensors, order = {}, []
-            for _ in range(n_tensors):
-                raw, klen = gs._read_string(f)
-                name = raw.decode("utf-8", "replace")
-                nd = struct.unpack("<I", f.read(4))[0]
-                dims = list(struct.unpack(f"<{nd}Q", f.read(8 * nd)))
-                dt = struct.unpack("<I", f.read(4))[0]
-                off = struct.unpack("<Q", f.read(8))[0]
-                tensors[name] = (dims, dt, off)
-                order.append(name)
-            ti_end = f.tell()
+    def _parse_header(f, path, size):
+        """Parse version, KV, tensor-info, alignment, data_start from an open byte source.
+        `size` is the file's declared total — stat for a local file, `x-linked-size` from a HEAD
+        for a remote one — and `f` may be a BytesIO holding only a fetched window: struct errors
+        out of a truncated window are how the remote reader knows to fetch more."""
+        if f.read(4) != GGUF_MAGIC:
+            raise SystemExit(f"{path}: not a GGUF")
+        version = struct.unpack("<I", f.read(4))[0]
+        if version not in (2, 3):
+            raise SystemExit(f"{path}: GGUF version {version} (this writer emits version 3)")
+        n_tensors = struct.unpack("<Q", f.read(8))[0]
+        n_kv = struct.unpack("<Q", f.read(8))[0]
+        kv = []
+        for _ in range(n_kv):
+            raw, klen = gs._read_string(f)
+            key = raw.decode("utf-8", "replace")
+            vtype = struct.unpack("<I", f.read(4))[0]
+            cost, value, et = read_value(f, vtype)
+            kv.append((key, vtype, et, value))
+        tensors, order = {}, []
+        for _ in range(n_tensors):
+            raw, klen = gs._read_string(f)
+            name = raw.decode("utf-8", "replace")
+            nd = struct.unpack("<I", f.read(4))[0]
+            dims = list(struct.unpack(f"<{nd}Q", f.read(8 * nd)))
+            dt = struct.unpack("<I", f.read(4))[0]
+            off = struct.unpack("<Q", f.read(8))[0]
+            tensors[name] = (dims, dt, off)
+            order.append(name)
+        ti_end = f.tell()
         declared = kv_get(kv, "general.alignment")
         align = declared if isinstance(declared, int) and declared > 0 else 32
         data_start = ti_end + (-ti_end % align)
-        if data_start > size:
+        # A zero-tensor shard (the tokenizer/metadata file of a split repo) legitimately ends at
+        # its KV: the aligned data_start runs past EOF because there is no payload region at all.
+        # Anything WITH tensors must really have the room it declares.
+        if data_start > size and n_tensors:
             raise SystemExit(f"{path}: tensor-info ends at {ti_end:,} B but the file is "
                              f"{size:,} B — truncated, or the alignment guess is wrong")
         return dict(version=version, kv=kv, tensors=tensors, order=order, ti_end=ti_end,
                     align=align, data_start=data_start, size=size, n_tensors=n_tensors)
+
+    @staticmethod
+    def _read_header(path):
+        """Parse version, KV, tensor-info, alignment, data_start. Reads only the header region —
+        for a URL, a growing window of Range GETs that stops as soon as the account parses."""
+        if is_url(path):
+            hd = auth_headers(path)
+            total = gs.http_head(path, headers=hd)[0]
+            window = min(total, WINDOW0)
+            while True:
+                try:
+                    buf = gs.http_range(path, 0, window - 1, headers=hd)
+                    return Model._parse_header(io.BytesIO(buf), path, total)
+                except (struct.error, ValueError):
+                    if window >= total:
+                        raise SystemExit(f"{path}: header does not parse within its {total:,} bytes")
+                    window = min(total, window * 2)
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            return Model._parse_header(f, path, size)
 
     def _fill_spans(self):
         """Each tensor's ROOM in its source file: the gap to the next tensor's start (its span,
@@ -458,7 +581,7 @@ def build_model(out_path, version, kv, spec, align, dry=False, report=None):
                 for s in spec:
                     h = handles.get(s["src_path"])
                     if h is None:
-                        h = handles[s["src_path"]] = open(s["src_path"], "rb")
+                        h = handles[s["src_path"]] = open_source(s["src_path"])
                     h.seek(s["src_data_start"] + s["src_offset"])
                     remaining = s["packed"]
                     while remaining > 0:
@@ -583,7 +706,7 @@ def cmd_extract(args):
             if args.raw:
                 target = os.path.join(args.out, sanitize(n) + ".bin")
                 if not args.dry_run:
-                    with open(target, "wb") as out, open(s["src_path"], "rb") as h:
+                    with open(target, "wb") as out, open_source(s["src_path"]) as h:
                         h.seek(s["src_data_start"] + s["src_offset"])
                         remaining = s["packed"]
                         while remaining:
@@ -652,9 +775,18 @@ def cmd_merge(args):
         if args.prefer:
             hit = None
             for pat, side in args.prefer:
-                if fnmatch.fnmatch(n, pat) or re.search(pat, n):
+                if fnmatch.fnmatch(n, pat):
                     hit = side
                     break
+                # The regex form is the second opinion, not the primary: a glob like `*.ssm_*` is
+                # not valid regex at all (`nothing to repeat`), and compiling it unguarded made
+                # every non-matching tensor raise instead of falling through to the size rule.
+                try:
+                    if re.search(pat, n):
+                        hit = side
+                        break
+                except re.error:
+                    pass
             if hit == "a":
                 chosen[n], reasons[n] = a, "prefer"
                 continue

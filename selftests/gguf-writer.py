@@ -33,6 +33,11 @@ and a real model file never enters the claims.
   9. a failed write leaves NOTHING behind: the target is never created and the `.part` staging
      file is removed on any error, including Ctrl-C. `GGUF_WRITER_KEEP_PART=1` opts back in to
      keeping it, because a partial file is useful exactly when you are debugging the failure
+  10. remote sources: an http(s):// SRC is parsed, unioned across comma-separated shards, read
+      by Range GET, and `build_model` through a RemoteFile is byte-identical to the same build
+      from the local file — all served by injected fakes over the same fixture bytes, so the
+      test never dials out. The auth-header rule (hub hosts only) and the growing-window loop
+      are exercised on the same fakes.
 """
 
 import csv
@@ -415,6 +420,22 @@ def main():
             fail(fails, "--dry-run wrote a file")
         if "DRY RUN" not in o or "metadata" not in o.lower():
             fail(fails, f"--dry-run did not print its plan and metadata note: {o[:200]}")
+        # --prefer regression: a glob like `*.only_b*` is not a valid regex, and the old code
+        # compiled it unguarded — every non-matching tensor raised re.PatternError instead of
+        # falling through to the size rule. It must merge cleanly with a glob-prefer.
+        prefer_out = os.path.join(tmp, "prefer-merge.gguf")
+        rc, o, e = run_tool(["merge", a, b, prefer_out, "--prefer", "*.only_b*=b"])
+        if rc != 0:
+            fail(fails, f"--prefer with a glob-only (invalid-regex) pattern failed: {(o + e)[:200]}")
+        else:
+            PM = gw.Model(prefer_out)
+            # e.only_b exists only in B anyway; the point is the run completed and min-of-two
+            # still decided everything else. Check one min decision survived un-preferred:
+            ab = {t: (A.tensors[t][4] <= B.tensors[t][4]) for t in set(A.tensors) & set(B.tensors)
+                  if "only_" not in t}
+            if any(PM.tensors[t][1] != (A.tensors[t][1] if smaller else B.tensors[t][1])
+                   for t, smaller in ab.items()):
+                fail(fails, "--prefer changed tensors it was not supposed to touch")
         unknown = write_custom_gguf(os.path.join(tmp, "unknown.gguf"), dtype_id=250, elems=128,
                                     blob=b"z" * 100)
         rc, o, e = run_tool(["list", unknown])
@@ -448,6 +469,79 @@ def main():
         os.environ.pop("GGUF_WRITER_KEEP_PART", None)
         if not os.path.exists(os.path.join(tmp, "keep.gguf.part")):
             fail(fails, "GGUF_WRITER_KEEP_PART=1 did not keep the partial file for debugging")
+
+        # 10. remote sources, served by fixture bytes: no socket is opened, exactly like the
+        #     gguf-sections remote tests (the two HTTP entrypoints are the only sockets, so
+        #     replacing them in-process exercises the whole URL path over known-good bytes).
+        data_map = {"http://fake.invalid/A.gguf": read_bytes(a, 0, os.path.getsize(a)),
+                    "http://fake.invalid/custom.gguf": read_bytes(custom, 0, os.path.getsize(custom))}
+        calls = {"head": 0, "range": 0, "window_max": 0}
+
+        def fake_head(url, headers=None):
+            calls["head"] += 1
+            return len(data_map[url]), None, "fixture served by the selftest"
+
+        def fake_range(url, s, e, headers=None):
+            calls["range"] += 1
+            calls["window_max"] = max(calls["window_max"], e - s + 1)
+            body = data_map[url][s:e + 1]
+            if len(body) != e - s + 1:
+                raise SystemExit(f"fake hub: out-of-range ask {s}-{e}")
+            return body
+
+        real = (gw.gs.http_head, gw.gs.http_range)
+        gw.gs.http_head, gw.gs.http_range = fake_head, fake_range
+        try:
+            url = "http://fake.invalid/A.gguf"
+            if gw.auth_headers(url):
+                fail(fails, "auth_headers sent an Authorization header to a non-hub host — that is "
+                            "how a token leaks into a third-party CDN's logs")
+            mu = gw.Model(url)
+            ml = gw.Model(a)
+            for name in ml.tensors:
+                if mu.tensors.get(name) != ml.tensors[name]:
+                    fail(fails, f"remote Model disagrees with the local file on {name}: "
+                                f"{mu.tensors.get(name)!r} vs {ml.tensors[name]!r}")
+                if mu.spans.get(name) != ml.spans.get(name):
+                    fail(fails, f"remote span for {name} is {mu.spans.get(name)}, local is "
+                                f"{ml.spans.get(name)}")
+            if mu.kv != ml.kv:
+                fail(fails, "remote Model read a different KV section than the local file")
+            # union of two comma-separated URLs with disjoint tensor sets
+            mun = gw.Model(url + ",http://fake.invalid/custom.gguf")
+            if set(mun.tensors) != set(ml.tensors) | set(gw.Model(custom).tensors):
+                fail(fails, "comma-separated URLs did not union into both files' tensors")
+            # a RemoteFile slice equals the same slice of the local file
+            rf = gw.RemoteFile(url)
+            rf.seek(100)
+            if rf.read(64) != read_bytes(a, 100, 64):
+                fail(fails, "RemoteFile.read returned bytes the local file does not have at 100..164")
+            rf.seek(rf.total)
+            if rf.read(16) != b"":
+                fail(fails, "RemoteFile.read past EOF returned data instead of b''")
+            # a full build_model through RemoteFile == the same build from the local path, byte for byte
+            names = [n for n in mu.order if n in mu.tensors][:3]
+            du, dl = os.path.join(tmp, "remote-build.gguf"), os.path.join(tmp, "local-build.gguf")
+            gw.build_model(du, 3, list(mu.kv), [gw.spec_from(mu, n) for n in names], mu.align)
+            gw.build_model(dl, 3, list(ml.kv), [gw.spec_from(ml, n) for n in names], ml.align)
+            if read_bytes(du, 0, os.path.getsize(du)) != read_bytes(dl, 0, os.path.getsize(dl)):
+                fail(fails, "a model built from URL byte-ranges is not byte-identical to the same "
+                            "model built from the local file — remote copy is lying")
+            # the growing-window path: shrink the first window so the header must be refetched
+            # until it parses, then the account must still match the one-shot parse
+            r_before = calls["range"]
+            saved, gw.WINDOW0 = gw.WINDOW0, 8
+            try:
+                mgrow = gw.Model(url)
+            finally:
+                gw.WINDOW0 = saved
+            if calls["range"] <= r_before + 1:
+                fail(fails, "shrinking the header window did not force a refetch — the growth "
+                            "loop is not being exercised")
+            if set(mgrow.tensors) != set(ml.tensors):
+                fail(fails, "a header assembled from grown windows lost tensors")
+        finally:
+            gw.gs.http_head, gw.gs.http_range = real
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -460,7 +554,8 @@ def main():
           "gguf-py as an independent reader); min-of-two merge puts each tensor's bytes in from the "
           "file that is smaller for it, aligned and non-overlapping; per-tensor metadata lists are "
           "filtered to what the output keeps; a custom dtype id survives the copy while gguf-py "
-          "refuses the same file; an undersized tensor is refused by name; --dry-run writes nothing")
+          "refuses the same file; an undersized tensor is refused by name; --dry-run writes nothing; "
+          "remote sources read by byte range and build a byte-identical model without dialing out")
     return 0
 
 

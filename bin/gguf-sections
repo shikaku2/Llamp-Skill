@@ -897,11 +897,14 @@ def published_digest(hd):
                   if etag else "the hub published no x-linked-etag")
 
 
-def http_head(url):
-    """(total_bytes, published_sha256_or_None, how_the_digest_is_known) from one HEAD request."""
+def http_head(url, headers=None):
+    """(total_bytes, published_sha256_or_None, how_the_digest_is_known) from one HEAD request.
+    `headers` is for gated repositories: a Bearer token from the caller's HF CLI cache, applied
+    by the caller only to hub hosts — never to whatever the redirect resolves to."""
     opener = urllib.request.build_opener(_NoRedirect)
     try:
-        resp = opener.open(urllib.request.Request(url, method="HEAD"), timeout=30)
+        resp = opener.open(urllib.request.Request(url, method="HEAD", headers=dict(headers or {})),
+                           timeout=30)
         code, headers = resp.status, resp.headers
     except urllib.error.HTTPError as exc:            # 302/307 is the NORMAL answer, headers on it
         if exc.code not in (301, 302, 303, 307, 308):
@@ -926,10 +929,13 @@ def checked_range(url, start, end, body):
     return body
 
 
-def http_range(url, start, end):
+def http_range(url, start, end, headers=None):
     """bytes [start, end] inclusive, following the hub's redirect. 206 is the expected answer, and
-    a short one is an error: a partial answer parsed anyway is how a remote file lies."""
-    req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+    a short one is an error: a partial answer parsed anyway is how a remote file lies.
+    `headers` carries a hub token when the caller has one, on hub URLs only (see http_head)."""
+    hdrs = {"Range": f"bytes={start}-{end}"}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             body = r.read()
