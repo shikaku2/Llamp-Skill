@@ -168,16 +168,6 @@ from fractions import Fraction
 
 # Fallback snapshot of enum ggml_type (llama.cpp ggml/include/ggml.h, read 2026-11-29,
 # GGML_TYPE_COUNT = 44). Used only when ggml.h cannot be found.
-#
-# The TurboQuant-family entries at 44-53 are NOT STANDARD: they come from the
-# llama-cpp-turboquant forks (TheTom/nickistre/hyzlim, the WHT-rotation Lloyd-Max scheme),
-# spliced into the enum AFTER mainline GGML_TYPE_COUNT. They are experimental and their IDs are
-# fork-specific and subject to change -- different forks renumber the same scheme differently,
-# so these names are a best-effort hint for files with no readable ggml.h, not authoritative.
-# Note mainline already occupies 43 (F8_E4M3) while every 2-bit TurboQuant reuses 43, a real
-# collision, so 43 stays F8_E4M3 here. For an exact scan of a fork-built file, point
-# GGUF_SECTIONS_GGML_H / LLAMA_CPP_DIR at that fork's tree so enum AND geometry come from it.
-# IDs read from a Dec-2026 checkout of TheTom/llama-cpp-turboquant.
 GGML_TYPE_SNAPSHOT = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1",
     10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
@@ -185,9 +175,29 @@ GGML_TYPE_SNAPSHOT = {
     22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
     29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 40: "NVFP4",
     41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3",
-    # nonstandard TurboQuant-family types (see note above; subject to change)
-    44: "TURBO3_0", 45: "TQ3_1S", 46: "TQ4_1S", 47: "TURBO4_0",
-    51: "TURBO5_0", 52: "TURBO6_0", 53: "TQ3_4S",
+}
+
+# Agention "Gyro" trellis quantization types -- NOT part of mainline llama.cpp and subject to
+# change, but published as an open spec (Apache 2.0), so their byte layout is authoritative here
+# rather than guessed from byte counts. They are transcribed from
+#   https://gitlab.com/agentionai-group/agention-gyro  SPEC.md v1.1
+#   https://gitlab.com/agentionai-group/llama.cpp     ggml.h enum + ggml-common.h static_asserts
+# (both cloned under ~/checkouts). The scheme is trellis-coded quantization with a block-Hadamard
+# rotation (QTIP family, Tseng et al. 2024); the "TQ1_0/TQ2_0/TQ3_0" in Agention file names are
+# only Hub size-class labels, NOT the mainline ternary types at enum 34/35. Every block is
+# blck_size=128: a 2-byte fp16 scale d followed by a tail-biting trellis stream of steps*K bits.
+# IDs are Agention-specific and only meaningful for files written by their encoder; when a real
+# ggml.h defines the same number, that header wins and this table is consulted only as a hint.
+# Each entry: dtype number -> (name, elements per block, block bytes).
+AGENTION_TRELLIS_TYPES = {
+    144: ("TQ2_T", 128, 34),   # K=8,  32 steps of 4  -> 2.125 bpw   (Gyro-M "TQ2_0" experts)
+    145: ("TQK6",  128, 26),   # K=6,  32 steps of 4  -> 1.625 bpw
+    146: ("TQK7",  128, 30),   # K=7,  32 steps of 4  -> 1.875 bpw
+    147: ("TQP5",  128, 42),   # K=5,  64 steps of 2  -> 2.625 bpw
+    148: ("TQP6",  128, 50),   # K=6,  64 steps of 2  -> 3.125 bpw
+    149: ("TQP7",  128, 58),   # K=7,  64 steps of 2  -> 3.625 bpw
+    150: ("TQK5",  128, 22),   # K=5,  32 steps of 4  -> 1.375 bpw (spec-only; not yet in fork enum)
+    151: ("TQK4",  128, 18),   # K=4,  32 steps of 4  -> 1.125 bpw (spec-only; not yet in fork enum)
 }
 
 # Ceiling on how many ggml.h files get parsed when none is named explicitly. It bounds the
@@ -278,6 +288,12 @@ def load_ggml_types():
 
 
 DTYPE_NAME, DTYPE_SOURCE = load_ggml_types()
+
+# Layer the Agention trellis types onto whatever enum this process resolved -- only for numbers
+# the resolved header does not already define, so a real ggml.h always wins and these are a
+# fallback name + geometry for files whose number no llama.cpp build on this box claims.
+for _num, (_nm, _elems, _bytes) in AGENTION_TRELLIS_TYPES.items():
+    DTYPE_NAME.setdefault(_num, _nm)
 
 # Exact per-element bytes for the flat types, keyed by NAME so they follow whatever
 # numbering the enum actually uses.
@@ -472,6 +488,13 @@ def load_block_geometry():
 
 
 BLOCK_GEOMETRY, BLOCK_SOURCE = load_block_geometry()
+
+# Same idea for block geometry: fill in the Agention trellis types only when the resolved llama.cpp
+# source does not already define them. The values are transcribed from the published spec / the
+# Agention fork's ggml-common.h static_asserts, so they are byte-authoritative, not inferred from
+# the file's sizes -- and check_geometry still verifies them against the file's own spans.
+for _nm, _elems, _bytes in AGENTION_TRELLIS_TYPES.values():
+    BLOCK_GEOMETRY.setdefault(_nm, (_elems, _bytes))
 
 # GGUF is a container, not a kind of file. `general.architecture` says which llama.cpp loader
 # reads it, and some values are not weight files at all: a control vector is a per-layer F32
