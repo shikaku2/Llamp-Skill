@@ -1119,8 +1119,10 @@ def cmd_align(args):
         raise SystemExit(f"{args.src}: no tensors to lay out — a metadata-only shard needs "
                          "--set, not --to")
     kv = list(model.kv)
-    for note in normalize_split_keys(kv, len(spec)):
-        print(f"  metadata edited: {note}")
+    # NO normalize_split_keys here: --to relays this same file's tensor set. A file that is shard
+    # N of M of a family keeps its split keys exactly — zeroing them (as a new single-file output
+    # must) would make llama.cpp and strata refuse the family: check_split wants split.count/no
+    # consistent across every shard, and the tensor membership is unchanged by a relayout.
     replaced = kv_set(kv, "general.alignment", KV_U32, target)
     print(f"  metadata {'override' if replaced else 'added'}: general.alignment = {target} (U32)")
     old_total = sum(s["size"] for s in model.shards)

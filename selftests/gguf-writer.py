@@ -656,6 +656,19 @@ def main():
         if r.alignment != 4096 or r.data_offset % 4096:
             fail(fails, f"gguf-py reads the rewritten file with alignment {r.alignment} / data "
                         f"offset {r.data_offset}")
+        # regression (real bug, hit on the strata flash-next shards): --to relays THIS file's
+        # tensor set, so the split keys stay as declared. Zeroing them — what a new single-file
+        # output must do — made llama.cpp and strata's check_split refuse every shard of the
+        # family, and the byte-patch back was possible only because the types were preserved.
+        _, sc = field(r, "split.count")
+        _, sno = field(r, "split.no")
+        _, stc = field(r, "split.tensors.count")
+        if sc is None or int(sc) != 2 or sno is None or int(sno) != 1 or stc is None or int(stc) != 4:
+            fail(fails, f"align --to changed the shard keys it must leave alone "
+                        f"(split.count={sc!r} split.no={sno!r} split.tensors.count={stc!r}; "
+                        "fixture A declared 2 / 1 / 4)")
+        if "split.tensors" not in r.fields:
+            fail(fails, "align --to dropped the split.tensors membership list of a relaid shard")
         src = gw.Model(a)
         for name in src.tensors:
             want = read_bytes(*t_of(src, name))
