@@ -224,7 +224,15 @@ class ReadsTheSource(unittest.TestCase):
         # empty GGUF_SECTIONS_GGML_SRC on a box that HAS llama.cpp still finds one (which is the
         # right behaviour, and the reason this test needs both knobs at once).
         mod = load_bin(geom_src=str(empty), home=str(nowhere))
-        self.assertEqual(mod.BLOCK_GEOMETRY, {})  # no crash, and no invented geometry
+        # Nothing measured: no ggml.c/ggml-common.h pair, no BLOCK_SOURCE, and nothing invented —
+        # except the Agention trellis fallback, which is a spec table rather than a measurement
+        # (its numbers appear in no mainline source), so it survives by design. Assert exactly
+        # that set: a llama.cpp checkout found through any other knob would show up as extra
+        # measured entries (Q4_0, IQ3_S …) and fail here, as it did on a box with a
+        # llama-cpp-turboquant tree when this test still expected {}.
+        trellis = {nm: (elems, nbytes) for _num, (nm, elems, nbytes) in
+                   mod.AGENTION_TRELLIS_TYPES.items()}
+        self.assertEqual(mod.BLOCK_GEOMETRY, trellis)
         self.assertIsNone(mod.BLOCK_SOURCE)
 
     def test_an_explicit_override_beats_whatever_the_box_has(self):
