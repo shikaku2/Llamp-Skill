@@ -38,11 +38,26 @@ and a real model file never enters the claims.
       from the local file — all served by injected fakes over the same fixture bytes, so the
       test never dials out. The auth-header rule (hub hosts only) and the growing-window loop
       are exercised on the same fakes.
+  11. align: the declared key and the physical layout are reported as separate facts; --check is
+      a boolean test (exit 1 on mismatch); --to rewrites the file onto the new grid, byte-
+      identically, and the printed total is the file's actual size to the byte — including the
+      pad after the last tensor, which an earlier version left out of its arithmetic
+  12. the relabel fast path: a file that DECLARES 32 but is physically laid out on 4096 is
+      corrected by touching ≤8 header bytes, not by moving payload — tensor bytes, file size,
+      and every other byte stay exactly as they were
+  13. dedup: the grid arithmetic between a 32-aligned file and a 4096 relayout of ITSELF —
+      identical tensors that a block-grid deduper cannot see, the identical-offset exact case,
+      dtype mismatches reported as never-dedupable, --quick without reads, JSON parseable with
+      nothing else on stdout, same-file and non-power-of-two refusals
+  14. memory: extract, align-rewrite and dedup all run under a 96 MiB `prlimit --as` against a
+      64 MiB tensor file — anything that ever `open(path).read()`s a whole file again dies here
+      instead of on someone's 60 GB merge
 """
 
 import csv
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -229,6 +244,47 @@ def build_fixtures(tmp):
           ("e.only_b", "F32", blob(64, 8))],
          [])
     return a_path, b_path
+
+
+def write_declared_wrong(path):
+    """A GGUF that DECLARES general.alignment = 32 but whose payload is physically laid out
+    on 4096: ti_end itself on a page boundary (so a reader using the declared 32 still finds
+    the data at the right byte — this file is loadable and internally coherent), and tensor
+    offsets multiples of 4096. This is the file `align --to 4096` must fix by rewriting only
+    the 4-byte value, not by moving payload for a label.
+    """
+    kv = [("general.architecture", gw.KV_STR, None, "qwen2"),
+          ("general.name", gw.KV_STR, None, "declares-32-laid-out-4096"),
+          ("general.alignment", gw.KV_U32, None, 32)]
+    tensors = [("blk.0.attn_q.weight", [512], blob(2048, 11)),
+               ("blk.1.ffn_down.weight", [2048], blob(8192, 12))]
+    ti = bytearray()
+    offs = []
+    off = 0
+    for name, dims, data in tensors:
+        off += (-off) % 4096
+        offs.append(off)
+        off += len(data)
+    for (name, dims, data), o in zip(tensors, offs):
+        ti += gw.enc_string(name) + struct.pack("<I", len(dims))
+        for d in dims:
+            ti += struct.pack("<Q", d)
+        ti += struct.pack("<I", 0) + struct.pack("<Q", o)
+    kvb = b"".join(gw.enc_kv_entry(*e) for e in kv)
+    pad_filler_len = (4096 - (24 + len(kvb) + len(ti) + 8 + 3 + 4 + 8)) % 4096
+    kv2 = kv + [("pad", gw.KV_STR, None, "x" * pad_filler_len)]
+    kvb = b"".join(gw.enc_kv_entry(*e) for e in kv2)
+    assert (24 + len(kvb) + len(ti)) % 4096 == 0
+    with open(path, "wb") as f:
+        f.write(b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(tensors))
+                + struct.pack("<Q", len(kv2)))
+        f.write(kvb)
+        f.write(bytes(ti))
+        for (name, dims, data), o in zip(tensors, offs):
+            f.write(b"\x00" * (o - f.tell()))
+            f.write(data)
+        f.write(b"\x00" * ((-f.tell()) % 4096))
+    return path
 
 
 def main():
@@ -571,6 +627,209 @@ def main():
                 fail(fails, "a header assembled from grown windows lost tensors")
         finally:
             gw.gs.http_head, gw.gs.http_range = real
+
+        # 11. align: declared and physical are separate facts; --check tests; --to rewrites
+        rc, o, e = run_tool(["align", a])
+        if rc != 0 or "ABSENT" not in o or "NO —" not in o:
+            fail(fails, f"align on the 32-default fixture: rc {rc}: {o[:220]}")
+        rc, _, _ = run_tool(["align", a, "--check", "4096"])
+        if rc != 1:
+            fail(fails, f"--check 4096 on a 32-aligned file exited {rc}; a --check-only run is "
+                        "a boolean test and must exit 1 on mismatch")
+        rc, _, _ = run_tool(["align", a, "--check", "32"])
+        if rc != 0:
+            fail(fails, "--check 32 must accept the GGUF default (no key present == 32)")
+        alout = os.path.join(tmp, "aligned4096.gguf")
+        rc, o, e = run_tool(["align", a, "--to", "4096", "--out", alout, "--dry-run"])
+        if rc != 0 or os.path.exists(alout) or "DRY RUN" not in o:
+            fail(fails, f"align --dry-run --to exited {rc} or wrote {alout}: {(o + e)[:220]}")
+        rc, o, e = run_tool(["align", a, "--to", "4096", "--out", alout])
+        if rc != 0:
+            fail(fails, f"align --to 4096 exited {rc}: {(o + e)[:300]}")
+        M = gw.Model(alout)
+        okm, whym = M.matches_align(4096)
+        if not okm:
+            fail(fails, f"the file align wrote still does not match 4096: {whym}")
+        if M.shards[0]["data_start"] % 4096:
+            fail(fails, f"aligned data region starts at {M.shards[0]['data_start']:,}, not on a page")
+        r = gguf_read(alout)
+        if r.alignment != 4096 or r.data_offset % 4096:
+            fail(fails, f"gguf-py reads the rewritten file with alignment {r.alignment} / data "
+                        f"offset {r.data_offset}")
+        src = gw.Model(a)
+        for name in src.tensors:
+            want = read_bytes(*t_of(src, name))
+            got, declared, _dt = tensor_bytes(r, name)
+            if got != want or declared != len(want):
+                fail(fails, f"align moved {name}'s payload: gguf-py reads {len(got)} B and they "
+                            f"are not the source's {len(want)} bytes")
+        d2, _ = account(alout)
+        if d2 and d2["leftover"] != 0:
+            fail(fails, f"align output does not account: {d2['leftover']} B off")
+        if os.path.getsize(alout) <= os.path.getsize(a):
+            fail(fails, "the 4096 relayout did not grow the file — where did the padding go")
+        m = re.search(r"-> ([\d,]+) B", o)
+        if not m or int(m.group(1).replace(",", "")) != os.path.getsize(alout):
+            fail(fails, f"align printed a total that is not the file's size: line said "
+                        f"{m.group(0) if m else 'nothing'} but the file is {os.path.getsize(alout)} B")
+        before = open(alout, "rb").read()
+        rc, o, _ = run_tool(["align", alout, "--to", "4096"])
+        if rc != 0 or "nothing to change" not in o:
+            fail(fails, f"align --to on an already-matching file: rc {rc}: {o[:200]}")
+        if open(alout, "rb").read() != before:
+            fail(fails, "a no-op align still rewrote the file")
+        rc, o, e = run_tool(["align", alout, "--to", "3000"])
+        if rc == 0 or "power of two" not in (o + e):
+            fail(fails, f"--to 3000 was not refused as a non-power-of-two: {(o + e)[:200]}")
+
+        # 12. relabel fast path: declared 32, physically 4096 → ≤8 bytes change, nothing moves
+        p4096 = write_declared_wrong(os.path.join(tmp, "declared-wrong.gguf"))
+        dw = gw.Model(p4096)
+        ok0, why0 = dw.matches_align(4096)
+        if ok0:
+            fail(fails, "the relabel fixture already matches 4096 — the fixture is wrong and "
+                        "everything below would pass vacuously")
+        payload = {n: read_bytes(*t_of(dw, n)) for n in dw.tensors}
+        shutil.copy(p4096, p4096 + ".ref")
+        rc, o, _ = run_tool(["align", p4096, "--to", "4096", "--dry-run"])
+        if rc != 0 or "relabel" not in o.lower():
+            fail(fails, f"align --dry-run on the relabel fixture: rc {rc}: {o[:200]}")
+        if open(p4096, "rb").read() != open(p4096 + ".ref", "rb").read():
+            fail(fails, "the dry-run relabel wrote to the file")
+        rc, o, e = run_tool(["align", p4096, "--to", "4096"])
+        if rc != 0 or "relabeled in place" not in o:
+            fail(fails, f"in-place relabel: rc {rc}: {(o + e)[:220]}")
+        if os.path.getsize(p4096) != os.path.getsize(p4096 + ".ref"):
+            fail(fails, "the relabel changed the file size — payload moved")
+        now, ref = open(p4096, "rb").read(), open(p4096 + ".ref", "rb").read()
+        ndiff = sum(1 for x, y in zip(now, ref) if x != y)
+        if not (0 < ndiff <= 8):
+            fail(fails, f"a relabel touched {ndiff} bytes; it must be at most the 8 bytes of one "
+                        "integer value and at least 1 (the value changed)")
+        dw2 = gw.Model(p4096)
+        ok2, why2 = dw2.matches_align(4096)
+        if not ok2:
+            fail(fails, f"after relabel the file still does not match 4096: {why2}")
+        if {n: read_bytes(*t_of(dw2, n)) for n in dw2.tensors} != payload:
+            fail(fails, "payload bytes changed during a relabel that promised to move none")
+        r2 = gguf_read(p4096)
+        if r2.alignment != 4096 or r2.data_offset != dw.shards[0]["data_start"]:
+            fail(fails, f"gguf-py reads the relabeled file at data offset {r2.data_offset}, "
+                        f"alignment {r2.alignment} (expected 4096 / {dw.shards[0]['data_start']})")
+        d2, _ = account(p4096)
+        if d2 and d2["leftover"] != 0:
+            fail(fails, f"relabeled file does not account: {d2['leftover']} B off")
+
+        # 13. dedup: the grid arithmetic between a 32-aligned file and a 4096 relayout of itself
+        y = os.path.join(tmp, "aligned-of-a.gguf")
+        rc, o, e = run_tool(["extract", a, y, "--align", "4096"])
+        if rc != 0:
+            fail(fails, f"extract --align 4096 for the dedup fixture: {(o + e)[:200]}")
+        rc, o, e = run_tool(["dedup", a, y, "--json"])
+        if rc != 0:
+            fail(fails, f"dedup exited {rc}: {(o + e)[:300]}")
+        dd = json.loads(o)                      # must parse: --json puts nothing else on stdout
+        tot = sum(t["packed"] for t in dd["identical"])
+        want_tot = sum(A.tensors[n][4] for n in A.tensors)
+        if dd["only_a"] or dd["only_b"] or dd["mismatches"] or dd["differing"]:
+            fail(fails, f"dedup on identical content found spurious buckets: {dd['only_a']}, "
+                        f"{dd['only_b']}, {len(dd['mismatches'])} mism, {len(dd['differing'])} diff")
+        if len(dd["identical"]) != len(A.tensors) or tot != want_tot:
+            fail(fails, f"dedup identical set is {len(dd['identical'])} tensors / {tot} B; expected "
+                        f"{len(A.tensors)} / {want_tot}")
+        if dd["dedupeable_now"]["identical_abs"]:
+            fail(fails, f"identical tensors in different layouts report identical offsets: "
+                        f"{dd['dedupeable_now']['identical_abs']} B")
+        if dd["dedupeable_now"]["grid_4096"]:
+            fail(fails, "a 32-aligned file and a 4096-aligned one share a 4 KiB grid — they must "
+                        "not; that is the whole point of the command")
+        if dd["layout_to_fix"] != [a]:
+            fail(fails, f"dedup says the file to relayout is {dd['layout_to_fix']}, expected [A]")
+        rc, o, _ = run_tool(["dedup", a, y])
+        if "RELAYOUT UNLOCKS" not in o or "align" not in o:
+            fail(fails, f"dedup's human output did not recommend the fix: {o[:240]}")
+        rc, o, _ = run_tool(["dedup", a, y, "--quick", "--json"])
+        dq = json.loads(o)
+        if dq["verified"] or not dq["unverified"] or dq["identical"]:
+            fail(fails, f"--quick must compare nothing: verified={dq['verified']}, "
+                        f"identical={len(dq['identical'])}, unverified={len(dq['unverified'])}")
+        y2 = os.path.join(tmp, "aligned-copy.gguf")
+        shutil.copyfile(y, y2)
+        rc, o, _ = run_tool(["dedup", y, y2, "--json"])
+        dx = json.loads(o)
+        if dx["dedupeable_now"]["identical_abs"] != tot or dx["layout_to_fix"]:
+            fail(fails, f"dedup on a byte-identical pair: identical_abs {dx['dedupeable_now']['identical_abs']} (want {tot}), to-fix {dx['layout_to_fix']}")
+        rc, o, _ = run_tool(["dedup", a, b, "--json"])   # the merge fixtures: 3 dtype clashes
+        dm = json.loads(o)
+        if dm["only_a"] != 1 or dm["only_b"] != 1 or len(dm["mismatches"]) != 3:
+            fail(fails, f"dedup on the A/B merge fixtures: only_a {dm['only_a']}, only_b "
+                        f"{dm['only_b']}, mismatches {len(dm['mismatches'])} (expected 1/1/3)")
+        if dm["identical"]:
+            fail(fails, "dedup called dtype-different tensors identical")
+        drep = os.path.join(tmp, "dedup.csv")
+        rc, o, e = run_tool(["dedup", a, y, "--report", drep])
+        rows = list(csv.DictReader(open(drep)))
+        if rc != 0 or len(rows) != len(A.tensors) or "sav_4096" not in rows[0] or "absB" not in rows[0]:
+            fail(fails, f"dedup --report CSV: rc {rc}, {len(rows)} rows, cols {list(rows[0]) if rows else '—'}")
+        rc, o, e = run_tool(["dedup", a, a])
+        if rc == 0 or "same file" not in (o + e):
+            fail(fails, f"dedup of a file against itself was not refused: {(o + e)[:160]}")
+        rc, o, e = run_tool(["dedup", a, y, "--block", "300"])
+        if rc == 0 or "power of two" not in (o + e):
+            fail(fails, f"dedup --block 300 was not refused: {(o + e)[:160]}")
+
+        # 14. memory: the whole file is larger than the process may ever hold. 64 MiB payload
+        # under a 96 MiB RLIMIT_AS — the sin this tool exists to avoid (open(path).read())
+        # turns into an immediate MemoryError instead of a 60 GB swap storm.
+        pr = subprocess.run(["which", "prlimit"], capture_output=True)
+        if pr.returncode == 0:
+            import numpy as np
+            from gguf import GGUFWriter
+            pat = bytes(range(251))
+            n = 64 << 20
+            data = (pat * (n // len(pat) + 1))[:n]
+            big = os.path.join(tmp, "mem-big.gguf")
+            w = GGUFWriter(big, "qwen2")
+            w.add_name("mem-big")
+            w.add_tensor("big.weight", np.frombuffer(data, dtype=np.float32))
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            big2 = os.path.join(tmp, "mem-big-4096.gguf")
+            for step in (["extract", big, big2], ["align", big, "--to", "4096", "--out", big2]):
+                p = subprocess.run(["prlimit", "--as=100000000", "--", sys.executable, str(BIN)] + step,
+                                   capture_output=True, text=True)
+                if p.returncode != 0:
+                    fail(fails, f"{step[0]} exceeded a 96 MiB cap on a 64 MiB file (rc "
+                                f"{p.returncode}): {(p.stdout + p.stderr)[-260:]}")
+            p = subprocess.run(["prlimit", "--as=100000000", "--", sys.executable, str(BIN),
+                                "dedup", big, big2, "--json"], capture_output=True, text=True)
+            if p.returncode != 0:
+                fail(fails, f"dedup exceeded a 96 MiB cap streaming two 64 MiB files: "
+                            f"{(p.stdout + p.stderr)[-260:]}")
+            try:
+                bj = json.loads(p.stdout)
+            except json.JSONDecodeError:
+                fail(fails, "dedup --json under the cap did not emit parseable JSON")
+            else:
+                if len(bj["identical"]) != 1 or bj["dedupeable_now"]["identical_abs"]:
+                    fail(fails, f"capped dedup of two differently laid out 64 MiB files: "
+                                f"{bj['dedupeable_now']}")
+            big3 = os.path.join(tmp, "mem-big-4096-copy.gguf")
+            shutil.copyfile(big2, big3)
+            p = subprocess.run(["prlimit", "--as=100000000", "--", sys.executable, str(BIN),
+                                "dedup", big2, big3, "--json"], capture_output=True, text=True)
+            if p.returncode != 0:
+                fail(fails, f"dedup of identical 64 MiB twins exceeded the cap: "
+                            f"{(p.stdout + p.stderr)[-260:]}")
+            try:
+                bj = json.loads(p.stdout)
+            except json.JSONDecodeError:
+                fail(fails, "capped twin dedup --json was not parseable")
+            else:
+                if bj["dedupeable_now"]["identical_abs"] != n:
+                    fail(fails, f"capped twin dedup reports identical_abs "
+                                f"{bj['dedupeable_now']['identical_abs']}, want {n}")
+        else:
+            print("  note: prlimit not found — the memory-cap claim of this selftest was skipped")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -584,7 +843,12 @@ def main():
           "file that is smaller for it, aligned and non-overlapping; per-tensor metadata lists are "
           "filtered to what the output keeps; a custom dtype id survives the copy while gguf-py "
           "refuses the same file; an undersized tensor is refused by name; --dry-run writes nothing; "
-          "remote sources read by byte range and build a byte-identical model without dialing out")
+          "remote sources read by byte range and build a byte-identical model without dialing out; "
+          "align checks declared vs physical alignment, rewrites byte-identically onto 4096 with a "
+          "total that matches the file size to the byte, and relabels a 4-byte lie in place without "
+          "moving payload; dedup computes the btrfs grid arithmetic (hidden-by-misalignment, "
+          "identical-offset exact, dtype-mismatch) and prints the relayout that unlocks it; "
+          "extract/align/dedup stream under a 96 MiB rlimit against 64 MiB files")
     return 0
 
 

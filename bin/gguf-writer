@@ -29,6 +29,23 @@ not go through it.
                                            instead of lucky
   gguf-writer list SRC [PATTERN …]               the tensor table a script can consume
                                            (name, dtype, dims, elems, packed bytes, @file)
+  gguf-writer align SRC [--check N] [--to N] [--out FILE]
+                                           what alignment the file REALLY has: the declared
+                                           general.alignment and the layout the payload
+                                           physically uses, side by side, with a verdict
+                                           against N (default 4096). --to N corrects it —
+                                           a 4-byte metadata relabel when the bytes already
+                                           satisfy N, otherwise a full tensor relayout on the
+                                           new grid (atomic .part rename; tensor bytes never
+                                           move when nothing about them has to)
+  gguf-writer dedup A B [--quick] [--block N]
+                                           what a btrfs deduper could reclaim between two
+                                           GGUFs: shared tensors compared byte for byte, then
+                                           the grid arithmetic of what duperemove can actually
+                                           submit. A byte-identical tensor whose two copies sit
+                                           at different block residues is INVISIBLE to a
+                                           block-grid deduper — that loss is what a file's
+                                           alignment decides, and `align --to 4096` is the fix
 
 Remote sources: SRC (and either merge side) may be an http(s):// address, or a comma-separated
 list of them for a split repo's shards. The header arrives as a growing window of Range GETs and
@@ -56,6 +73,17 @@ Everything else survives byte-identical. `--set KEY=VALUE` adds or overrides any
   --report CSV     per-tensor record of the choices and the offsets written
   --dry-run        compute the layout and print the plan; write nothing
 
+Alignment, why it is worth a command: the declared `general.alignment` and the layout the file
+physically uses are TWO facts, and nothing upstream checks that they agree — gguf-py validates
+the key's type and power-of-two, then pads to whatever value it likes, so a file can declare 4096
+and be laid out on 32 (or declare 32 and be laid out on 4096, which `align` repairs by touching
+only the four value bytes). What the number is worth downstream: llama.cpp's mmap disables itself
+when the tensor data section is not page-aligned, per-tensor mmap needs every tensor start on the
+page, and a block-grid dedupe tool (duperemove) can only see a shared tensor when the two copies
+start at the same residue mod its block size — which a 32-aligned model and a 4096-aligned model
+of one base model will not do. `align --to 4096` fixes the first two; `dedup` measures the third
+and says which command unlocks it.
+
 Streaming: the header is read as a bounded prefix (a 120 GB file's header is ~11 MB), and
 tensor payloads are copied in chunks, so nothing here loads a whole model into RAM — an
 earlier version did `open(path).read()` and swapped 90 GB.
@@ -71,6 +99,7 @@ import struct
 import sys
 import urllib.parse
 from importlib.machinery import SourceFileLoader
+from math import gcd
 
 # gguf-sections supplies the byte-accurate GGUF parser and the quant block-geometry table — it is
 # the only reason this program exists, because gguf-py's reader refuses dtype ids outside its enum
@@ -100,6 +129,7 @@ KV_STR, KV_ARR, KV_U32, KV_I32, KV_F32 = KV_STRING, KV_ARRAY, KV_UINT32, KV_INT3
 KV_U64, KV_I64, KV_F64 = KV_UINT64, KV_INT64, KV_FLOAT64
 INT_TYPES = (KV_BOOL, KV_UINT8, KV_INT8, KV_UINT16, KV_INT16, KV_UINT32, KV_INT32,
              KV_UINT64, KV_INT64)
+PAGE = 4096
 
 USAGE = __doc__
 
@@ -375,6 +405,13 @@ class Model:
         self.version = 3
         self.src_version = first["version"]
         self.align = max(s["align"] for s in self.shards)
+        self.shard_gcd = {}                     # observed offset grid per shard (≥ declared)
+        for si in range(len(self.shards)):
+            g = 0
+            for t in self.tensors.values():
+                if t[3] == si:
+                    g = gcd(g, t[2])
+            self.shard_gcd[si] = g
         self._fill_spans()
 
     @staticmethod
@@ -492,20 +529,83 @@ class Model:
     def source_of(self, name):
         dims, dt, off, si, packed, ne = self.tensors[name]
         sh = self.shards[si]
-        return dict(path=sh["path"], data_start=sh["data_start"], offset=off, packed=packed,
-                    dims=dims, dtype=dt, nelems=ne, span=self.spans[name])
+        return dict(path=sh["path"], shard=si, data_start=sh["data_start"], offset=off,
+                    packed=packed, dims=dims, dtype=dt, nelems=ne, span=self.spans[name])
 
     def check_fit(self, name):
         """The safety property: the packed size must fit the room the file gives the tensor, and
         the room minus the alignment must not exceed it (otherwise the file's own layout disagrees
-        with the geometry table and a splice would copy the wrong number of bytes)."""
+        with the geometry table and a splice would copy the wrong number of bytes). The alignment
+        used is max(declared, observed offset gcd): a file that declares 32 but actually spaces
+        tensors on 4096 reserves gaps the declared key cannot explain, and that is a metadata bug
+        for `align` to fix, not a geometry failure that should block reading the bytes."""
         s = self.source_of(name)
-        lo = s["span"] - self.align + 1
+        eff = max(self.shards[s["shard"]]["align"], self.shard_gcd.get(s["shard"], 0))
+        lo = s["span"] - eff + 1
         if not (lo <= s["packed"] <= s["span"]):
             raise SystemExit(f"{self.path}: {name} — geometry says {s['packed']:,} B packed, "
                              f"the file gives {s['span']:,} B of room "
                              f"(allowed {lo:,}..{s['span']:,}); refusing to copy it")
         return s
+
+    # ---------------------------------------------------------------- alignment facts
+    def layout_facts(self):
+        """Declared alignment + what the payload layout PHYSICALLY is, per shard. The key can
+        lie: gguf-py validates `general.alignment`'s type and power of two but never checks the
+        layout against it, and a hand-written file can declare anything. Every alignment claim
+        here is derived from the bytes, not from the key."""
+        declared = kv_get(self.kv, "general.alignment")
+        rows = []
+        for si, sh in enumerate(self.shards):
+            offs = [t[2] for t in self.tensors.values() if t[3] == si]
+            g = 0
+            for o in offs:
+                g = gcd(g, o)
+            rows.append(dict(path=sh["path"], ti_end=self.headers[si]["ti_end"],
+                             data_start=sh["data_start"], size=sh["size"],
+                             n_tensors=len(offs), stored_gcd=g))
+        return dict(declared=declared, key_present=isinstance(declared, int) and declared > 0,
+                    effective=self.align, shards=rows)
+
+    def matches_align(self, target):
+        """True when this file IS a GGUF laid out as if written with general.alignment = target:
+        the key declares it, every tensor offset is a multiple of it, and each shard's payload
+        starts exactly where a reader that re-derives the data offset from the tensor-info end
+        would look. A mismatch here is what makes mmap degrade or break, and what hides shared
+        tensors from a block-grid deduper."""
+        lay = self.layout_facts()
+        if not lay["key_present"]:
+            # an absent key IS a GGUF written with alignment 32 — that is the spec default
+            if target != 32:
+                return False, "no general.alignment key (the GGUF default is 32)"
+        elif lay["declared"] != target:
+            return False, f"declares general.alignment = {lay['declared']}"
+        for row in lay["shards"]:
+            if row["n_tensors"] and row["stored_gcd"] % target:
+                return False, (f"{row['path']}: tensor offsets have gcd {row['stored_gcd']}, "
+                               f"not multiples of {target}")
+            want = align_up(row["ti_end"], target)
+            if row["data_start"] != want:
+                return False, (f"{row['path']}: payload starts at {row['data_start']:,} B but a "
+                               f"reader with alignment {target} would look at {want:,} B")
+        return True, ""
+
+    def grid_facts(self, grid=PAGE):
+        """How many tensor STARTS (absolute file offsets, data-region start included) sit on a
+        `grid`-byte boundary — the visibility a block-grid deduper has of this file."""
+        off = sum(1 for _n, (_d, _dt, o, si, _p, _ne) in self.tensors.items()
+                  if (self.shards[si]["data_start"] + o) % grid)
+        return dict(on_grid=len(self.tensors) - off, off_grid=off,
+                    data_start_on_grid=all(s["data_start"] % grid == 0 for s in self.shards))
+
+
+# ---------------------------------------------------------------- alignment helpers
+def is_pow2(n):
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def align_up(x, n):
+    return x + (-x % n)
 
 
 # ---------------------------------------------------------------- tensor selection
@@ -542,7 +642,11 @@ def build_model(out_path, version, kv, spec, align, dry=False, report=None):
         pos += (-pos) % align
         offs.append(pos)
         pos += s["packed"]
-    data_total = pos
+    # The copy loop pads AFTER every tensor, including the last one (that is what llama.cpp's
+    # writer does), so the file's true length is `pos` rounded up once more. An earlier version
+    # reported `pos` here and the printed size was up to align-1 bytes short of the file — fine
+    # at align=32, loud at align=4096.
+    data_total = pos + (-pos) % align
     ti = bytearray()
     for s, off in zip(spec, offs):
         ti += enc_string(s["name"]) + struct.pack("<I", len(s["dims"]))
@@ -879,6 +983,324 @@ def cmd_list(args):
     print(f"total packed {sum(model.tensors[n][4] for n in names):,} B")
 
 
+# ---------------------------------------------------------------- align command
+def align_target_valid(n):
+    if not is_pow2(n) or n < 32:
+        raise SystemExit(f"--to {n}: alignment must be a power of two of at least 32 "
+                         "(gguf-py's reader rejects non-powers of two outright, and llama.cpp's "
+                         "quant pads expect multiples of 32). 4096 is the page-aligned norm")
+    if n > 1 << 24:
+        raise SystemExit(f"--to {n}: above 16 MiB every tensor pads to at least that much — "
+                         "stick to 4096 unless you have a reason for the gap")
+
+
+def describe_alignment(model, check):
+    """Print the declared key and the physical layout side by side, then the verdict."""
+    lay = model.layout_facts()
+    print(f"  declared: general.alignment = "
+          + (str(lay["declared"]) if lay["key_present"] else "ABSENT (GGUF default is 32)"))
+    for row in lay["shards"]:
+        g = row["stored_gcd"] if row["n_tensors"] else 0
+        print(f"  layout:   {row['path']}: tensor-info ends {row['ti_end']:,} B, payload starts "
+              f"{row['data_start']:,} B, tensor-offset gcd {g}"
+              + ("" if row["n_tensors"] else " (no tensors in this shard)"))
+        if row["data_start"] % PAGE:
+            print(f"            payload start sits {row['data_start'] % PAGE} B inside a page — "
+                  "llama.cpp degrades or disables mmap here, and a 4K-grid deduper cannot see this file")
+    ok, why = model.matches_align(check)
+    print(f"  matches a GGUF written with general.alignment = {check}: "
+          + (f"YES" if ok else f"NO — {why}"))
+    return ok
+
+
+def can_relabel(model, target):
+    """The fast path: when the payload ALREADY satisfies `target` and only the declared value is
+    wrong, changing that value alone leaves the file valid — provided the header keeps its exact
+    byte length, i.e. one local file, the key present and integer-typed (adding or re-typing an
+    entry moves ti_end, which moves data_start, which moves every tensor)."""
+    lay = model.layout_facts()
+    if len(model.shards) != 1 or is_url(model.shards[0]["path"]):
+        return False
+    if not lay["key_present"] or lay["declared"] == target:
+        return False
+    entry = next((e for e in model.kv if e[0] == "general.alignment"), None)
+    if entry is None or entry[1] not in INT_TYPES or entry[1] == KV_BOOL:
+        return False
+    for row in lay["shards"]:
+        if row["n_tensors"] and row["stored_gcd"] % target:
+            return False
+        if align_up(row["ti_end"], target) != row["data_start"]:
+            return False
+    return True
+
+
+def skip_value(f, vtype):
+    """Advance past one KV value WITHOUT materializing it — relabel's walk needs positions only,
+    and read_value would build a 100k-entry tokenizer list into RAM just to throw it away."""
+    if vtype == KV_STR:
+        n = struct.unpack("<Q", f.read(8))[0]
+        f.seek(n, 1)
+        return
+    if vtype == KV_ARR:
+        et = struct.unpack("<I", f.read(4))[0]
+        count = struct.unpack("<Q", f.read(8))[0]
+        for _ in range(count):
+            skip_value(f, et)
+        return
+    if vtype not in gs.FIXED:
+        raise SystemExit(f"unsupported GGUF KV value type {vtype}")
+    f.seek(gs.FIXED[vtype], 1)
+
+
+def relabel_in_place(model, target):
+    """Rewrite ONLY the value bytes of general.alignment, in place: r+b (never truncates), at most
+    8 bytes at the entry's own position, then fsync. Refuses (leaving the file untouched) when the
+    entry is missing or not an integer value, or the walk cannot reach it."""
+    path = model.shards[0]["path"]
+    with open(path, "r+b") as f:
+        f.seek(16)
+        n_kv = struct.unpack("<Q", f.read(8))[0]
+        f.seek(24)
+        for _ in range(n_kv):
+            raw, _klen = gs._read_string(f)
+            vtype = struct.unpack("<I", f.read(4))[0]
+            if raw == b"general.alignment":
+                if vtype not in INT_TYPES or vtype == KV_BOOL:
+                    return False
+                f.write(struct.pack(gs.CODE[vtype], target))
+                f.flush()
+                os.fsync(f.fileno())
+                return True
+            skip_value(f, vtype)
+    return False
+
+
+def cmd_align(args):
+    model = Model(args.src)
+    size_txt = f", {os.path.getsize(args.src):,} B" if not is_url(args.src) else ""
+    print(f"{args.src}: {len(model.tensors)} tensor(s) in {len(model.shards)} shard(s){size_txt}")
+    check = args.check if args.check is not None else PAGE
+    if not is_pow2(check) or check < 1:
+        raise SystemExit(f"--check {check}: must be a positive power of two")
+    matches = describe_alignment(model, check)
+    if not args.to:
+        if args.check is not None and not matches:
+            raise SystemExit(1)     # --check is a test, not a report: exit 1 says "no match"
+        return
+    target = args.to
+    align_target_valid(target)
+    ok_t, why_t = model.matches_align(target)
+    if ok_t:
+        print(f"  already matches general.alignment = {target}: nothing to change")
+        return
+    if args.out is None and can_relabel(model, target):
+        path = model.shards[0]["path"]
+        size = os.path.getsize(path)
+        if args.dry_run:
+            print(f"  DRY RUN: would relabel general.alignment {model.layout_facts()['declared']} -> "
+                  f"{target} in place; the payload is already {target}-aligned, so all "
+                  f"{size:,} B stay put and the file size does not change")
+            return
+        if relabel_in_place(model, target):
+            after = Model(path)
+            ok2, why2 = after.matches_align(target)
+            if not ok2:
+                raise SystemExit(f"after relabeling, {path} still does not match {target}: {why2}")
+            print(f"  relabeled in place: general.alignment -> {target}; tensor bytes untouched, "
+                  f"file size unchanged ({size:,} B)")
+            return
+        print("  relabel declined on the re-check (the entry is not what can_relabel promised); "
+              "doing a full relayout instead")
+    out = args.out or args.src
+    if is_url(out):
+        raise SystemExit(f"--to needs a local destination file; {out} is a URL. Pass --out FILE")
+    spec = [spec_from(model, n) for n in model.order if n in model.tensors]
+    if not spec:
+        raise SystemExit(f"{args.src}: no tensors to lay out — a metadata-only shard needs "
+                         "--set, not --to")
+    kv = list(model.kv)
+    for note in normalize_split_keys(kv, len(spec)):
+        print(f"  metadata edited: {note}")
+    replaced = kv_set(kv, "general.alignment", KV_U32, target)
+    print(f"  metadata {'override' if replaced else 'added'}: general.alignment = {target} (U32)")
+    old_total = sum(s["size"] for s in model.shards)
+    total, _ = build_model(out, model.src_version, kv, spec, target,
+                           dry=args.dry_run, report=args.report)
+    print(f"  {'would relayout' if args.dry_run else 'relaid'} {len(spec)} tensor(s) on a "
+          f"{target}-byte grid: {old_total:,} B -> {total:,} B "
+          f"({total - old_total:+,} B of padding and metadata)")
+    if args.dry_run:
+        print("DRY RUN: nothing written")
+
+
+# ---------------------------------------------------------------- dedup analysis
+def grid_savings(off, length, block):
+    """How much of [off, off+length) lives in FULL grid blocks of `block` bytes inside the region:
+    the extent a block-based deduper (duperemove hashes whole blocks) can hash and submit as ONE
+    unit. A tensor starting mid-block has that partial block shared with its NEIGHBOUR's bytes, so
+    only whole blocks can ever hash-compare — and only against a copy of the same tensor starting
+    at the same residue, which is the alignment question this whole command exists to ask."""
+    start = (off + block - 1) // block * block
+    if start >= off + length:
+        return 0
+    return ((off + length - start) // block) * block
+
+
+def cmd_dedup(args):
+    def say(*a):
+        if not args.json:                 # --json means the ONLY stdout is JSON, for scripts
+            print(*a)
+    block = args.block
+    if not is_pow2(block) or block < PAGE:
+        raise SystemExit(f"--block {block}: must be a power of two of at least 4096 — btrfs dedupe "
+                         "cannot address finer than the filesystem block, and duperemove's floor "
+                         "is 4096 (its default is 131072)")
+    for side in (args.a, args.b):
+        if is_url(side):
+            raise SystemExit(f"dedup compares payload bytes and {side} is a URL — use "
+                             "gguf-sections --same-tensors for a remote layout, or download first")
+        if os.path.isdir(side):
+            raise SystemExit(f"dedup takes one GGUF per side; {side} is a directory of shards")
+    if os.path.samefile(args.a, args.b):
+        raise SystemExit("the two sides are the same file: there is nothing to dedupe between "
+                         "a file and itself (that would be in-file dedup, a duperemove -s question)")
+    A, B = Model(args.a), Model(args.b)
+    say(f"dedup analysis: {args.a}  vs  {args.b}")
+    grid_clean = {}
+    for tag, m in (("A", A), ("B", B)):
+        lay = m.layout_facts()
+        gf = m.grid_facts()
+        grid_clean[tag] = gf["off_grid"] == 0 and gf["data_start_on_grid"]
+        decl = lay["declared"] if lay["key_present"] else "absent (GGUF default 32)"
+        bad = []
+        if not gf["data_start_on_grid"]:
+            bad.append(f"payload starts at {m.shards[0]['data_start']:,} B, inside a page")
+        if gf["off_grid"]:
+            bad.append(f"{gf['off_grid']}/{len(m.tensors)} tensor starts off the 4096 grid")
+        say(f"  {tag} {m.path}: {len(m.tensors)} tensors, general.alignment {decl}, "
+              + ("4096-grid clean (dedupe-friendly)" if not bad
+                 else "; ".join(bad) + " → dedupe-hostile"))
+
+    sa, sb = set(A.tensors), set(B.tensors)
+    shared = sorted(sa & sb)
+    only_a, only_b = sorted(sa - sb), sorted(sb - sa)
+    say(f"  tensors: {len(shared)} shared by name, {len(only_a)} only in A, {len(only_b)} only in B")
+
+    mismatches, same_content, differ, unverified = [], [], [], []
+    read_total = 0
+    for n in shared:
+        ta, tb = A.tensors[n], B.tensors[n]
+        if ta[0] != tb[0] or ta[1] != tb[1]:
+            mismatches.append((n, f"dims {'x'.join(map(str, ta[0]))} {dtype_name(ta[1])} vs "
+                                  f"{'x'.join(map(str, tb[0]))} {dtype_name(tb[1])}"))
+            continue
+        x, y = A.check_fit(n), B.check_fit(n)
+        if x["packed"] != y["packed"]:
+            mismatches.append((n, f"packed {x['packed']:,} B vs {y['packed']:,} B"))
+            continue
+        L = x["packed"]
+        aA, aB = x["data_start"] + x["offset"], y["data_start"] + y["offset"]
+        if args.quick:
+            unverified.append((n, L, aA, aB))
+            continue
+        read_total += L                       # the streaming compare reads exactly this much
+        ok, where, _ba, _bb = gs.compare_tensor_bytes(x["path"], aA, y["path"], aB, L)
+        if ok:
+            same_content.append((n, L, aA, aB))
+        else:
+            differ.append((n, L, aA + where, aB + where))
+
+    def grid_at(t, grid):
+        _n, L, aA, aB = t
+        return grid_savings(aA, L, grid) if aA % grid == aB % grid else 0
+
+    checked = sum(t[1] for t in same_content)
+    assumed = sum(t[1] for t in unverified)
+    all_t = same_content + unverified
+    sav_4k = sum(grid_at(t, PAGE) for t in all_t)
+    sav_block = sum(grid_at(t, block) for t in all_t)
+    exact = sum(t[1] for t in all_t if t[2] == t[3])
+    after_relay = sum((t[1] // PAGE) * PAGE for t in all_t)
+
+    say(f"  bytes compared: {read_total:,} B streamed"
+          + (" (--quick: no payload was read; shared tensors counted as matching on name+dims+dtype)"
+             if args.quick else ""))
+    say(f"  byte-identical shared tensors: {len(same_content)} ({checked:,} B)"
+          + (f" · differ {len(differ)}" if not args.quick else f" · unverified {len(unverified)}"))
+    if differ:
+        for n, L, dA, dB in differ[:5]:
+            say(f"    differs: {n} ({L:,} B) first difference @A {dA:,} @B {dB:,}")
+        if len(differ) > 5:
+            say(f"    … and {len(differ) - 5} more")
+    if mismatches:
+        say(f"  same name, different dtype/dims/room — never dedupable ({len(mismatches)}):")
+        for n, why in mismatches[:5]:
+            say(f"    {n}: {why}")
+        if len(mismatches) > 5:
+            say(f"    … and {len(mismatches) - 5} more")
+    if only_a or only_b:
+        say(f"  one-sided tensors: {len(only_a) + len(only_b)} — unshared by definition")
+
+    say("  DEDUPEABLE NOW:")
+    say(f"    on the {block // 1024} KiB grid (duperemove's default block; ragged tails are "
+        f"hashed too, so this is a floor): {sav_block:,} B")
+    say(f"    on the 4 KiB grid (btrfs block size; duperemove -b 4k):      {sav_4k:,} B")
+    say(f"    of {exact:,} B the two copies sit at the IDENTICAL absolute offset — an "
+          "extent-level dedupe shares it whole")
+    if all_t:
+        mis = [m.path for tag, m in (("A", A), ("B", B)) if not grid_clean[tag]]
+        if mis:
+            gain = (f", whole-block floor {sav_4k:,} -> {after_relay:,} B"
+                    if after_relay > sav_4k else
+                    " (the per-tensor block floor is already spent; the real prize is "
+                    "extent-level dedupe)")
+            say(f"  RELAYOUT UNLOCKS MORE: relaying {', '.join(mis)} to 4096 puts the shared "
+                f"content on a common grid{gain}, and lets copies line up for exact-extent sharing")
+            say("    run: " + " && ".join(f"gguf-writer align {p} --to 4096" for p in mis))
+            say(f"    then:  re-run this command, and duperemove -d -b 4k {args.a} {args.b} "
+                "(it dedupes everything you point it at, not just this pair)")
+        else:
+            say(f"  both files are on the 4096 grid already — run: duperemove -d -b 4k "
+                f"{args.a} {args.b}")
+
+    if args.report:
+        import csv
+        with open(args.report, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "dtype", "packed", "absA", "absB", "compared", "identical",
+                        "same_absolute", "sav_4096", f"sav_{block}"])
+            for n, L, aA, aB in same_content:
+                w.writerow([n, dtype_name(A.tensors[n][1]), L, aA, aB, "yes", "yes",
+                            aA == aB, grid_at((n, L, aA, aB), PAGE), grid_at((n, L, aA, aB), block)])
+            for n, L, aA, aB in unverified:
+                w.writerow([n, dtype_name(A.tensors[n][1]), L, aA, aB, "no", "assumed",
+                            aA == aB, grid_at((n, L, aA, aB), PAGE), grid_at((n, L, aA, aB), block)])
+            for n, L, dA, dB in differ:
+                w.writerow([n, dtype_name(A.tensors[n][1]), L, dA, dB, "yes", "no", "", "", ""])
+
+    if args.json:
+        print(json.dumps(dict(
+            a=dict(path=args.a, tensors=len(A.tensors), declared=A.layout_facts()["declared"],
+                   grid=A.grid_facts()),
+            b=dict(path=args.b, tensors=len(B.tensors), declared=B.layout_facts()["declared"],
+                   grid=B.grid_facts()),
+            shared=len(shared), only_a=len(only_a), only_b=len(only_b),
+            mismatches=[dict(name=n, why=w) for n, w in mismatches],
+            differing=[dict(name=n, packed=L, first_diff_a=dA, first_diff_b=dB)
+                       for n, L, dA, dB in differ],
+            identical=[dict(name=n, packed=L, absA=aA, absB=aB, same_abs=aA == aB,
+                            sav_4096=grid_at((n, L, aA, aB), PAGE),
+                            sav_block=grid_at((n, L, aA, aB), block))
+                       for n, L, aA, aB in same_content],
+            unverified=[dict(name=n, packed=L, absA=aA, absB=aB) for n, L, aA, aB in unverified],
+            verified=not args.quick,
+            dedupeable_now=dict(grid_4096=sav_4k, grid_block=sav_block, block=block,
+                                identical_abs=exact),
+            after_relayout_to_4096=after_relay,
+            layout_to_fix=[m.path for tag, m in (("A", A), ("B", B)) if not grid_clean[tag]],
+        ), indent=2))
+
+
 def main():
     ap = argparse.ArgumentParser(prog="gguf-writer", description=USAGE.split("\n")[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -926,6 +1348,31 @@ def main():
     ls.add_argument("--invert", action="store_true")
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(fn=cmd_list)
+
+    al = sub.add_parser("align",
+                        help="report declared vs real alignment; --to N corrects the file to match")
+    al.add_argument("src")
+    al.add_argument("--check", type=int, help="verdict target (default 4096; with --check only, "
+                                              "exit 1 when the file does not match)")
+    al.add_argument("--to", type=int, help="rewrite the file so it matches general.alignment = N "
+                                           "(power of two ≥ 32; relabels in place when possible)")
+    al.add_argument("--out", help="rewrite destination (default: in place)")
+    al.add_argument("--report")
+    al.add_argument("--dry-run", action="store_true")
+    al.set_defaults(fn=cmd_align)
+
+    dd = sub.add_parser("dedup", help="what a btrfs deduper could reclaim between two GGUFs, "
+                                      "and which alignment is hiding it")
+    dd.add_argument("a")
+    dd.add_argument("b")
+    dd.add_argument("--quick", action="store_true",
+                    help="layout arithmetic only; do not stream-compare payload bytes")
+    dd.add_argument("--block", type=int, default=1 << 17,
+                    help="dedupe grid to estimate against (default 131072 = duperemove's "
+                         "default block; 4096 = the btrfs-block grid)")
+    dd.add_argument("--json", action="store_true")
+    dd.add_argument("--report")
+    dd.set_defaults(fn=cmd_dedup)
 
     args = ap.parse_args()
     if args.cmd == "merge":
