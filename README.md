@@ -143,6 +143,9 @@ is replaced by the skeleton link it was guarding.
 `--link-bins` additionally puts a PATH symlink (in `--path-dir`, default `~/.local/bin`) behind every
 IN-LANE bin, named after the file — `gguf-llamp`, `ksmprofit.py` — so the commands are invocable
 on a machine that has never seen this repo, still without the lane holding a second copy of them.
+A program may carry more than one name on that same file: `gguf-sections` and `gguf-writer` are
+symlinks to `bin/gguf-llamp`, so an old command line runs the merged program and the code stays
+one copy.
 What `install` does is symlinks plus one appended blurb: it copies nothing, rewrites no config file,
 and prints what it refuses. That blurb is the lane's generic wording — **your machine's own facts go
 in a section of your own**, and the blurb swap stops at the next heading of any level, so a `###`
@@ -313,6 +316,19 @@ GGUFs re-checks the two comparison modes — `--same-tensors` naming a differenc
 `@file` byte of each file, and `--block-sizes` reading block geometry from a fixture `ggml.c` +
 `ggml-common.h` pair and then testing it against the file's own spans. So a drift in the tool shows
 up here instead of in someone's wrong conclusion.
+
+The writer half joined the same file in 2026-12-24 (it used to import the reader for the parser, the
+block-geometry table and the range reader — two files owning the same three things is two files
+owning the same bug fix), and the merge is also where the lane's second hard lesson lives:
+
+> a byte account that closes proves the **size** of what it accounted, not the **content** — and a
+> probe whose biggest tensor fits in one `read()` cannot see a cursor bug.
+
+A `RemoteFile` that read its position and never moved it tiled a remote tensor's first 16 MiB over
+its whole span, at the correct length: the account closed at 0 leftover, `--same-tensors` matched,
+the dry-run looked clean, and the merged model answered `[1]nan`. The probe now copies a tensor
+*larger than the copy chunk* through the remote path and byte-compares it against the local build
+(probe 10b), because that is the only shape the bug can show up in.
 
 ### Two `bin:` forms, both live here
 

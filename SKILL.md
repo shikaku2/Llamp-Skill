@@ -39,7 +39,10 @@ One `### name` section, one field per line. Keep the field names exactly:
 - env: bin: stdlib only; selftest: its writer probes need gguf-py as an independent fixture-writer/reader — auto-discovers an interpreter that has it and re-execs, exits 2 (NO SAMPLE, not drift) if none exists
 - selftest: selftests/gguf-llamp.py
 - tier: measured
-- notes: total file size is NOT a correctness signal; the anchor is (n_tensors, payload region)
+- notes: total file size is NOT a correctness signal; the anchor is (n_tensors, payload region).
+  And a byte account that closes proves SIZE, not content: a remote copy whose cursor never
+  advanced tiled the first 16 MiB over a tensor's whole span, closed at 0 leftover, matched
+  --same-tensors, and the model answered [1]nan
 - updated: 2026-12-02T00:00:00
 ```
 
@@ -47,14 +50,18 @@ One `### name` section, one field per line. Keep the field names exactly:
 
 1. **Prefer editing an entry to adding one.** A new capability is usually a new *feature of an
    existing program* — the GGUF byte accountant gained `--keys`/`--tensors`/`--sha`, then
-   `--same-tensors` and `--block-sizes`; it never forked into six.
+   `--same-tensors` and `--block-sizes`, and in 2026-12-24 absorbed the writer that used to
+   import it (parser, block-geometry table and range reader — one copy shared by both halves);
+   it never forked into six, and the two old command names are symlinks to the merged file.
 2. **Never copy a program that has a canonical home.** If that home is outside the lane, index the
    path where it lives (`bin: /abs/path`, `bin-external: true`) — the original owns the bug fixes, and
    a copy forks them. If you want the program versioned instead, MOVE its home INTO the lane: keep it
    at `bin/<name>`, index it RELATIVE (`bin: bin/<name>`), and leave a symlink at the old path so the
-   command keeps working and there is still one copy of the file. Both forms are live: `gguf-llamp`
-   and `ksmprofit.py` are tracked in the lane (`~/.local/bin/gguf-llamp` and `~/ksmprofit.py` are
-   symlinks into it), while `unittest-parallel` points at pipx's install (`~/.local/bin/unittest-parallel`,
+   command keeps working and there is still one copy of the file. A merged program keeps the
+   names it swallowed the same way: `~/.local/bin/gguf-sections` and `~/.local/bin/gguf-writer`
+   are symlinks to `bin/gguf-llamp`, so an old command line runs the merge and the code stays
+   one file. Both forms are live: `gguf-llamp` and `ksmprofit.py` are tracked in the lane
+   (`~/.local/bin/gguf-llamp` and `~/ksmprofit.py` are symlinks into it), while `unittest-parallel` points at pipx's install (`~/.local/bin/unittest-parallel`,
    its venv under `~/.local/share/pipx/venvs/`), which owns its fixes: the lane indexes the command and
    vendors nothing.
 3. **Probe before trusting.** A `selftest` runs the bin on a real sample and reports its own code —
