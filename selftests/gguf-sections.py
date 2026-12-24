@@ -30,6 +30,12 @@ GGUF probe — needs a real file on this box (LLAMP_GGUF_SAMPLE / search roots):
      set and general.architecture. A hub edit that moved one of them is a different file, and the
      honest response is a FAIL naming which number moved.
 
+hub-token probe (probe 6, in-process, no fixture and no socket) — the gated-repo surface: HF_TOKEN
+  beats the CLI cache file, the token is attached to hub hosts only and dropped on the CDN hop a
+  `resolve/main` redirect names, and a 401 answered without a token says "asked anonymously" instead
+  of calling the repo gated. urllib forwards Authorization across a redirect (measured on 3.14), so
+  following the hops by hand is what keeps the token on the hub.
+
 safetensors probe — synthesizes its own fixtures, so it runs on any box, no download:
 
   4. accounting closes on a healthy shard, and the numbers are the ones the fixture was
@@ -1019,6 +1025,109 @@ def remote_claims() -> tuple:
     return fails, notes
 
 
+def hub_token_claims(tool: str) -> tuple:
+    """Probe 6: the hub-token surface, in-process and without dialing out.
+
+    The claims are about who gets the token and what the tool says when the hub refuses:
+      1. HF_TOKEN wins over the CLI cache file, and a cache file is used when the env is empty;
+      2. the token is attached to hub hosts only (huggingface.co, hf.co), never to the signed CDN
+         URL a `resolve/main` redirect names;
+      3. across a redirect hop the Authorization key is dropped and every other header survives;
+      4. a 401 answered without a token says "asked anonymously" and refuses to call the repo
+         gated (measured 2026-12-23: HF answers 401 anonymously for gated, private AND nonexistent
+         repos; the 404 only arrives with a token); with a token it names the terms/`hf auth whoami`;
+      5. the reason hop_headers exists at all: urllib forwards the caller's Authorization header
+         across a redirect. If a future Python stops doing that, that is a NOTE, not a failure.
+    """
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    from urllib.request import HTTPRedirectHandler
+
+    fails, notes = [], []
+    try:
+        spec = importlib.util.spec_from_loader("gs_hub", SourceFileLoader("gs_hub", tool))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+    except Exception as exc:                                        # noqa: BLE001
+        return [f"cannot import {tool} to read the hub-token surface: {exc!r}"], notes
+
+    # 1. precedence
+    if m.hub_token({"HF_TOKEN": " tok "}) != ("tok", "HF_TOKEN"):
+        fails.append("hub_token(HF_TOKEN) did not return the trimmed token from HF_TOKEN")
+    real_home = os.environ.get("HOME")
+    try:
+        os.environ["HOME"] = os.path.join(tempfile.mkdtemp(prefix="gs-nohome-"), "missing")
+        if m.hub_token({}) != ("", ""):
+            fails.append("hub_token with no HF_TOKEN and no cache file found a token anyway")
+        if real_home:
+            os.environ["HOME"] = real_home
+            tok, src = m.hub_token({})
+            notes.append(f"hub_token read {len(tok)} chars from {src!r}" if tok
+                         else "no HF_TOKEN and no ~/.cache/huggingface/token on this box: the tool "
+                              "asks the hub anonymously and says so")
+    finally:
+        if real_home:
+            os.environ["HOME"] = real_home
+
+    # 2. host gate
+    hub = ("https://huggingface.co/unsloth/x/resolve/main/a.gguf", "https://hf.co/a/b/resolve/main/x",
+           "https://HuggingFace.CO:443/a/b", "https://www.huggingface.co/a/b")
+    cdn = ("https://cdn-lfs.hf.co/repos/aa/bb", "https://cdn-lfs-us-1.hf.co/x/y",
+           "https://huggingface.co.example.com/a/b", "https://example.com/huggingface.co",
+           "file:///tmp/a.gguf", "")
+    for u in hub:
+        if not m.is_hub_url(u):
+            fails.append(f"is_hub_url said no for the hub host in {u!r}")
+        if m.hub_headers(u, "T") != {"Authorization": "Bearer T"}:
+            fails.append(f"hub_headers dropped the token on hub URL {u!r}")
+    for u in cdn:
+        if m.is_hub_url(u):
+            fails.append(f"is_hub_url said yes for a non-hub host in {u!r}")
+        if m.hub_headers(u, "T"):
+            fails.append(f"hub_headers put a token on non-hub URL {u!r}")
+    if m.hub_headers(hub[0], ""):
+        fails.append("hub_headers invented an Authorization header with no token")
+
+    # 3. one hop of the chain
+    base = {"Authorization": "Bearer T", "Range": "bytes=0-15", "X-Keep": "1"}
+    on = m.hop_headers(base, "https://huggingface.co/a/b/resolve/main/x.gguf")
+    off = m.hop_headers(base, "https://cdn-lfs.hf.co/repos/aa/bb")
+    if on.get("Authorization") != "Bearer T" or on.get("Range") != "bytes=0-15":
+        fails.append(f"hop_headers on the hub hop is {on!r}; token and Range must survive")
+    if "Authorization" in off or off.get("Range") != "bytes=0-15" or off.get("X-Keep") != "1":
+        fails.append(f"hop_headers on a CDN hop is {off!r}; the token must be dropped, the rest kept")
+
+    # 4. what a refusal says
+    anon = m.refused("u", 401, "Unauthorized", False)
+    tokd = m.refused("u", 401, "Unauthorized", True)
+    if "asked anonymously" not in anon or "gated" not in anon:
+        fails.append(f"a 401 answered anonymously reads {anon!r}; it must say the ask was anonymous")
+    if "hf auth" not in tokd or "asked anonymously" in tokd:
+        fails.append(f"a 401 with a token reads {tokd!r}; it must name the terms and hf auth whoami")
+    if "no such repo/file" not in m.refused("u", 404, "Not Found", True):
+        fails.append("a 404 with a token does not say the repo/file does not exist")
+    if "gated" not in m.refused("u", 403, "Forbidden", True):
+        fails.append("a 403 does not name the gated terms")
+
+    # 5. urllib really does forward the header, which is why hop_headers exists
+    req = urllib.request.Request("https://huggingface.co/a/b",
+                                headers={"Authorization": "Bearer T"})
+    try:
+        new = HTTPRedirectHandler().redirect_request(req, None, 302, "Found",
+                                                     {"location": "https://cdn-lfs.hf.co/x"},
+                                                     "https://cdn-lfs.hf.co/x")
+        fwd = bool(new is not None and new.get_header("Authorization") == "Bearer T")
+    except Exception as exc:                                        # noqa: BLE001
+        fwd, exc_note = False, repr(exc)
+    notes.append("urllib forwards Authorization across a redirect (measured on Python %d.%d): the "
+                 "tool follows hops by hand, so the hub token never reaches the CDN"
+                 % sys.version_info[:2] if fwd else
+                 "Python %d.%d did not forward Authorization across a redirect (%s): hop_headers is "
+                 "then belt-and-braces, not the only thing keeping the token on the hub"
+                 % (sys.version_info[:2], exc_note))
+    return fails, notes
+
+
 def main() -> int:
     fails = []
     if shutil.which(TOOL) is None and not os.path.isabs(TOOL):
@@ -1173,6 +1282,13 @@ def main() -> int:
               "may download a test model to have something to measure; reading a weight file by byte "
               "range and comparing it against a local copy is a separate claim, and it is not made "
               "silently.")
+
+    # 6. the hub-token surface, always measured: it needs no fixture and opens no socket, and it is
+    #    the half of the remote path that decides whether a refusal is explained honestly.
+    hf, hn = hub_token_claims(TOOL)
+    fails += hf
+    for line in hn:
+        print(line)
 
     if fails:
         print("STALE: gguf-sections GGUF probe failed:")

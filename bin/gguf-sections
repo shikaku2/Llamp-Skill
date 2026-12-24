@@ -59,6 +59,13 @@ PATH; one copy of the file, edited in the lane.
                                            remote one byte-identical without transferring either
                                            payload; where a payload was deliberately not fetched
                                            the line prints NOT MEASURED instead of guessing False
+  a gated repo                             needs a hub token: read from HF_TOKEN, else the HF
+                                           CLI cache (~/.cache/huggingface/token). It is sent to
+                                           the hub host alone, never to the signed CDN URL its
+                                           redirect names. Asked anonymously HF answers 401 for
+                                           gated, private AND nonexistent repos alike, so the
+                                           tool says "asked anonymously" there rather than
+                                           calling the repo gated
 
 No dependencies: GGUF v2/v3 and safetensors are both flat formats and hand-parsing either
 one is ~150 lines. Format is detected from the file, not the extension.
@@ -164,6 +171,7 @@ import struct
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urljoin, urlsplit
 from fractions import Fraction
 
 # Fallback snapshot of enum ggml_type (llama.cpp ggml/include/ggml.h, read 2026-11-29,
@@ -897,18 +905,78 @@ def published_digest(hd):
                   if etag else "the hub published no x-linked-etag")
 
 
+HUB_HOSTS = ("huggingface.co", "hf.co", "www.huggingface.co")
+
+
+def hub_token(env=None):
+    """(token, where_it_came_from) for gated repositories: `HF_TOKEN`, else the HF CLI cache file.
+
+    The hub hides why it refused an anonymous request (see refused()), so a token is what makes a
+    401/404 answer mean something. "" when the caller has neither."""
+    env = os.environ if env is None else env
+    tok = (env.get("HF_TOKEN") or "").strip()
+    if tok:
+        return tok, "HF_TOKEN"
+    path = os.path.expanduser("~/.cache/huggingface/token")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            tok = fh.read().strip()
+    except OSError:
+        return "", ""
+    return (tok, path) if tok else ("", "")
+
+
+def is_hub_url(url):
+    """True for the hub host itself. The token goes to the hub and nowhere else: a `resolve/main`
+    URL redirects to a signed CDN URL, and the hub token is worth nothing there."""
+    return (urlsplit(url).hostname or "").lower() in HUB_HOSTS
+
+
+def hub_headers(url, tok):
+    return {"Authorization": f"Bearer {tok}"} if (tok and is_hub_url(url)) else {}
+
+
+def refused(url, code, reason, sent_token):
+    """One line on what this answer means for THIS request. HF answers 401 to an anonymous ask for a
+    gated, a private AND a nonexistent repo (measured 2026-12-23: 401 anonymous, 404 with a Bearer
+    token, for a repo that does not exist), so without a token the reason is unknowable here."""
+    if code == 401:
+        return ("asked anonymously, and HF answers 401 for gated, private and nonexistent repos "
+                "alike: this does not show the repo is gated. Export HF_TOKEN (or run `hf auth "
+                "login`) and run it again."
+                if not sent_token else
+                "the hub refused this token: the repo is gated and its terms are not accepted by "
+                "this account, or the token has expired (`hf auth whoami`)")
+    if code == 403:
+        return "the hub forbids this account: a gated repo whose terms the token has not accepted"
+    if code == 404:
+        return "no such repo/file at this path" + ("" if sent_token else
+               " (the hub answers 404 anonymously for public paths, so this one is trustworthy)")
+    return f"HTTP {code} {reason}"
+
+
+def hop_headers(base, target):
+    """Headers for one hop of a redirect chain: a hub token travels on hub hops only. The hub's
+    `resolve/main` URL redirects to a signed CDN URL, where the token is worthless and would be a
+    leak, so the Authorization key is dropped the moment the chain leaves the hub host."""
+    return {k: v for k, v in base.items() if k != "Authorization" or is_hub_url(target)}
+
+
 def http_head(url, headers=None):
     """(total_bytes, published_sha256_or_None, how_the_digest_is_known) from one HEAD request.
     `headers` is for gated repositories: a Bearer token from the caller's HF CLI cache, applied
     by the caller only to hub hosts — never to whatever the redirect resolves to."""
+    tok, _ = hub_token()
+    hdrs = dict(hub_headers(url, tok))
+    hdrs.update(headers or {})
     opener = urllib.request.build_opener(_NoRedirect)
     try:
-        resp = opener.open(urllib.request.Request(url, method="HEAD", headers=dict(headers or {})),
+        resp = opener.open(urllib.request.Request(url, method="HEAD", headers=hdrs),
                            timeout=30)
         code, headers = resp.status, resp.headers
     except urllib.error.HTTPError as exc:            # 302/307 is the NORMAL answer, headers on it
         if exc.code not in (301, 302, 303, 307, 308):
-            raise SystemExit(f"{url}: HEAD answered HTTP {exc.code} {exc.reason}")
+            raise SystemExit(f"{url}: HEAD answered HTTP {exc.code} — {refused(url, exc.code, exc.reason, bool(hdrs.get('Authorization')))}")
         code, headers = exc.code, exc.headers
     except (urllib.error.URLError, OSError) as exc:  # offline, DNS, proxy, captive portal
         raise SystemExit(f"{url}: cannot reach it: {exc}")
@@ -932,21 +1000,35 @@ def checked_range(url, start, end, body):
 def http_range(url, start, end, headers=None):
     """bytes [start, end] inclusive, following the hub's redirect. 206 is the expected answer, and
     a short one is an error: a partial answer parsed anyway is how a remote file lies.
-    `headers` carries a hub token when the caller has one, on hub URLs only (see http_head)."""
-    hdrs = {"Range": f"bytes={start}-{end}"}
-    hdrs.update(headers or {})
-    req = urllib.request.Request(url, headers=hdrs)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            body = r.read()
-    except urllib.error.HTTPError as exc:
-        if exc.code == 416:
-            raise SystemExit(f"{url}: asked for bytes {start}-{end} of a smaller file "
-                             f"({exc.headers.get('content-range')})")
-        raise SystemExit(f"{url}: range GET answered HTTP {exc.code} {exc.reason}")
-    except (urllib.error.URLError, OSError) as exc:
-        raise SystemExit(f"{url}: cannot reach it: {exc}")
-    return checked_range(url, start, end, body)
+    `headers` carries a hub token when the caller has one, on hub URLs only (see http_head).
+
+    Redirects are followed by hand. urllib re-issues the request with the caller's headers on the
+    hop (its redirect handler drops only content-length/content-type), so a token given to urlopen
+    travels to the CDN the hub redirects to. Opening each hop itself, with the token attached to the
+    hub host alone, keeps it on the hub."""
+    tok, _ = hub_token()
+    base = dict(hub_headers(url, tok))
+    base.update(headers or {})
+    target = url
+    opener = urllib.request.build_opener(_NoRedirect)
+    for _ in range(6):                            # the hub answers 302 to a signed CDN URL
+        sent = hop_headers(base, target)
+        sent["Range"] = f"bytes={start}-{end}"
+        try:
+            with opener.open(urllib.request.Request(target, headers=sent), timeout=60) as r:
+                return checked_range(url, start, end, r.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                target = urljoin(target, exc.headers.get("location", ""))
+                continue
+            if exc.code == 416:
+                raise SystemExit(f"{url}: asked for bytes {start}-{end} of a smaller file "
+                                 f"({exc.headers.get('content-range')})")
+            raise SystemExit(f"{url}: range GET answered HTTP {exc.code} — "
+                             f"{refused(url, exc.code, exc.reason, 'Authorization' in sent)}")
+        except (urllib.error.URLError, OSError) as exc:
+            raise SystemExit(f"{url}: cannot reach it: {exc}")
+    raise SystemExit(f"{url}: redirect chain did not end within 6 hops")
 
 
 def is_url(x):
