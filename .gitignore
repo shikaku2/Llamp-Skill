@@ -6,3 +6,6 @@ venvs/*
 
 __pycache__/
 *.pyc
+
+# Working notes and open fixes, local to whoever is editing this tree
+todo.md
