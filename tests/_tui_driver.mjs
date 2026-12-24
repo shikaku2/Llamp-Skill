@@ -182,11 +182,17 @@ if (plainRow) plainRow.attrs.onMouseDown({ button: 0 })
 // human-only gesture pending rows use for deny. The fixture names its target so no decline row
 // races a probe of the same name.
 if (entryRow) entryRow.attrs.onMouseDown({ button: 2 })
-await sleep(3200) // the decline probes AND the retire's probeAll(true) re-measure
 
 // re-walk the dialog AFTER the actions: the redraw must have replaced it, so the retired entry is
 // gone from the ON-SCREEN list (not merely from disk) — this is the "looks like nothing happened"
 // fix, and the only way to tell it from a change that only touched the file.
+//
+// The retire ends in probeAll(true) -> redraw(), so the re-show is ASYNCHRONOUS and its cost is
+// the lane's probe cost, not this driver's: the probes run in subprocesses and a merged probe
+// (reader + writer halves in one run) takes seconds. A fixed sleep here measured the plugin against
+// a stopwatch and failed on a lane whose probes are simply slower. So: poll the rendered text until
+// the retired row is gone, bounded, and report how long the redraw took — a redraw that never
+// happens is still a failure, it is just a failure with a number attached.
 const textsAfter = []
 const walkAfter = (n) => {
   if (typeof n === "string") { textsAfter.push(n); return }
@@ -195,11 +201,19 @@ const walkAfter = (n) => {
     Object.values(n).forEach((v) => { if (v && typeof v === "object") walkAfter(v) })
   }
 }
-walkAfter(dialog)
+const walkAll = () => { textsAfter.length = 0; walkAfter(dialog); return textsAfter.join(" ") }
+let redrawMs = 0
+while (redrawMs < 20_000) {
+  if (!walkAll().includes(retireTarget)) break
+  await sleep(250)
+  redrawMs += 250
+}
+walkAll() // the state this suite asserts on: whatever the dialog rendered last
 
 console.log(JSON.stringify({
   dialog: dialog !== null,
   waitedMs: waited,
+  redrawMs,
   texts,
   textsAfter,
   clickables: clickables.map((c) => c.text.slice(0, 140)),

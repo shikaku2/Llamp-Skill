@@ -128,7 +128,15 @@ and a real model file never enters the claims.
       by Range GET, and `build_model` through a RemoteFile is byte-identical to the same build
       from the local file — all served by injected fakes over the same fixture bytes, so the
       test never dials out. The auth-header rule (hub hosts only) and the growing-window loop
-      are exercised on the same fakes.
+      are exercised on the same fakes. Two consecutive reads with NO seek are asserted against
+      consecutive local slices (a positioned seek+read is satisfied by a cursor that never moves).
+  10b. the big-tensor remote copy — THE regression for the cursor bug (fix 2026-12-24): a 19 MiB
+      fixture tensor, larger than the 16 MiB copy chunk, copied through RemoteFile and byte-compared
+      against the same build from the local path, with the request count asserted (>1, so the
+      multi-read copy loop really ran) and the largest request asserted ≤ the chunk. Every fixture
+      this probe used to have fit in ONE read(), which is why the probe passed on a bin that tiled
+      the first 16 MiB over any remote tensor bigger than the chunk — a file whose account closed,
+      whose --same-tensors matched, and whose PPL came out as nan.
   11. align: the declared key and the physical layout are reported as separate facts; --check is
       a boolean test (exit 1 on mismatch); --to rewrites the file onto the new grid, byte-
       identically, and the printed total is the file's actual size to the byte — including the
@@ -1919,6 +1927,59 @@ def probe_writer():
             if read_bytes(du, 0, os.path.getsize(du)) != read_bytes(dl, 0, os.path.getsize(dl)):
                 fail(fails, "a model built from URL byte-ranges is not byte-identical to the same "
                             "model built from the local file — remote copy is lying")
+            # the cursor contract, asserted DIRECTLY: two reads with no seek between them. A single
+            # positioned read (seek then read) is satisfied by a cursor that never moves, which is
+            # exactly why the original probe 10 passed on a bin that corrupted every big tensor.
+            rf.seek(100)
+            pair = (rf.read(64), rf.read(64))
+            if pair != (read_bytes(a, 100, 64), read_bytes(a, 164, 64)):
+                fail(fails, "RemoteFile.read() does not advance its cursor: two reads after "
+                            "seek(100) returned bytes the local file does not have at 100..164 and "
+                            "164..228 — a fixed cursor re-reads from the seek point")
+
+            # 10b. THE regression for that bug: a tensor LARGER than the 16 MiB copy chunk, copied
+            #      through RemoteFile. build_model seeks ONCE per tensor and then loops
+            #      read(min(1 << 24, remaining)), so a chunk-sized tensor never enters that loop —
+            #      every fixture this probe had before was under one chunk, and the bug tiled the
+            #      first 16 MiB over the whole span at the correct length, so the byte account,
+            #      --same-tensors and a dry-run all closed cleanly on a corrupt file. Measured
+            #      2026-12-23 on a 1,103,182,080 B LM head spliced from a hub URL: blocks 1-65 were
+            #      sha256-identical to block 0, first divergence at exactly 2**24, and
+            #      llama-perplexity answered [1]nan where the same merge from a local file gave
+            #      PPL 4.8631. This fixture is the smallest shape that can catch it: two chunks.
+            import numpy as np
+            from gguf import GGUFWriter
+            CH = gl.COPY_CHUNK                     # the bin's own chunk, not this probe's guess
+            pat = bytes(range(251))
+            n = CH + (3 << 20)                      # 19 MiB: one full chunk + a partial one
+            big_data = (pat * (n // len(pat) + 1))[:n]
+            bigp = os.path.join(tmp, "remote-big.gguf")
+            w = GGUFWriter(bigp, "qwen2")
+            w.add_name("remote-big")
+            w.add_tensor("big.weight", np.frombuffer(big_data, dtype=np.float32))
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            burl = "http://fake.invalid/remote-big.gguf"
+            data_map[burl] = read_bytes(bigp, 0, os.path.getsize(bigp))
+            mb, mlb = gl.Model(burl), gl.Model(bigp)
+            r_before, w_before = calls["range"], calls["window_max"]
+            db, dl2 = os.path.join(tmp, "remote-big-build.gguf"), os.path.join(tmp, "local-big-build.gguf")
+            gl.build_model(db, 1, list(mb.kv), [gl.spec_from(mb, "big.weight")], mb.align)
+            gl.build_model(dl2, 1, list(mlb.kv), [gl.spec_from(mlb, "big.weight")], mlb.align)
+            rb, rl = read_bytes(db, 0, os.path.getsize(db)), read_bytes(dl2, 0, os.path.getsize(dl2))
+            if rb != rl:
+                d = next(i for i in range(min(len(rb), len(rl))) if rb[i] != rl[i])
+                fail(fails, f"a {n:,} B tensor copied through RemoteFile is NOT byte-identical to "
+                            f"the local copy: first difference at byte {d:,} of {len(rb):,} — the "
+                            f"copy chunk is {CH:,} B, so a cursor that does not advance tiles the "
+                            f"first chunk over the tensor's whole span")
+            if calls["range"] <= r_before + 1:
+                fail(fails, f"a {n:,} B tensor was copied in {calls['range'] - r_before} range "
+                            f"request(s): the multi-read copy loop is not being exercised, so this "
+                            f"probe cannot see a cursor bug")
+            if calls["window_max"] > CH:
+                fail(fails, f"the copy asked the server for {calls['window_max']:,} B in one "
+                            f"request, more than the {CH:,} B copy chunk")
+            del data_map[burl]
             # the growing-window path: shrink the first window so the header must be refetched
             # until it parses, then the account must still match the one-shot parse
             r_before = calls["range"]

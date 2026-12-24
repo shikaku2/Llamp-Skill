@@ -216,6 +216,26 @@ tensor payloads are fetched by byte range — so `extract URL OUT blk.0.ssm_*` t
 tensors it names, and `merge LOCAL REMOTE --dry-run` computes a whole plan over gigabytes it
 never downloads. Hugging Face gated repos are served from the HF CLI's token cache (or HF_TOKEN),
 sent to huggingface.co and never to the CDN the redirect resolves to.
+  A remote tensor of ANY size is safe to copy: the payload streams in chunks of COPY_CHUNK
+(16 MiB) and the cursor advances with the bytes actually transferred, exactly as a local handle's
+does. This is a fix, not a description — until 2026-12-24 the cursor never moved, so a remote
+tensor larger than one chunk got its FIRST 16 MiB tiled over its whole span at the correct length,
+which no account, no --same-tensors run and no dry-run could see (the file was the right size and
+closed to the byte; the model came out `[1]nan`). selftests/gguf-llamp.py probe 10b is the guard:
+a 19 MiB fixture tensor copied through RemoteFile must be byte-identical to the same build from
+the local file, in more than one range request, with no request bigger than the chunk.
+
+Pattern matching, both places it happens (and the trap in the second one):
+  * PATTERN/SUBSTR arguments are `fnmatch` globs against the tensor name, and also against its
+    basename, so `blk.0.attn_q.weight` and `attn_q.weight` both answer to `*attn_q*`.
+  * `--prefer GLOB=a|b` tries the glob first and then the SAME string as a REGEX, unanchored, as a
+    second opinion — because a glob like `*.ssm_*` is not valid regex at all. That second pass is
+    what makes a sloppy pattern over-collect: `output.weight` matches all 52
+    `blk.N.attn_output.weight`, and `blk\\.[0-9]+\\.(attn_v|ffn_down)\\.weight` matches every
+    `ffn_down`, not the quants you meant (measured 2026-12-23: 53 and 104 tensors chosen where 1
+    and 58 were wanted). Anchor what you mean — `^output\\.weight$`, or a glob with the full name —
+    and read the plan's answer back: `merge` prints "sourced from A N tensors (…), from B M (…)".
+    That count line is the check. It is what caught the over-collection above.
 
 Required metadata edits (the only automatic ones, and they are reported):
   * a KV key whose STRING-ARRAY entries are tensor names of the declaring file is a per-tensor
@@ -2178,7 +2198,18 @@ class RemoteFile:
         take = min(n, max(0, self.total - self.pos))
         if take == 0:
             return b""
-        return http_range(self.url, self.pos, self.pos + take - 1)
+        body = http_range(self.url, self.pos, self.pos + take - 1)
+        # The cursor advance IS the file interface: a local handle moves on every read(), and
+        # build_model's copy loop relies on that — it seeks ONCE per tensor and then loops
+        # read(chunk). Without this line a tensor bigger than the chunk re-reads from its start and
+        # the first chunk tiles the whole span, at the right length, so the byte account closes and
+        # nothing in the tool reports it. Measured 2026-12-23 on a 1,103,182,080 B LM head spliced
+        # from a hub URL: blocks 1-65 were sha256-identical to block 0, first divergence at exactly
+        # 2**24, and llama-perplexity answered [1]nan where the same merge from a local file gave
+        # PPL 4.8631. Length-of-body, not `take`: a short answer is already an error inside
+        # http_range, so this can only move by what was actually transferred.
+        self.pos += len(body)
+        return body
 
 
 def open_source(path):
@@ -2190,6 +2221,13 @@ def open_source(path):
 # First header window for a remote read, doubled until the account parses. A named constant so the
 # selftest can shrink it and prove the growth path with a fixture file instead of a 100 GB one.
 WINDOW0 = 1 << 20
+
+# Payload copy chunk: the most any single read() of a tensor's bytes is asked for, local file or
+# URL alike. Named because the selftest asserts a remote copy asks for nothing larger (probe 10b),
+# and because the cursor bug this chunk exposes — a tensor spanning more than one read() is the
+# only shape where a handle that does not advance its position is observably wrong — is a function
+# of exactly this number.
+COPY_CHUNK = 1 << 24
 
 
 # ---------------------------------------------------------------- geometry / dtype
@@ -2664,7 +2702,7 @@ def build_model(out_path, version, kv, spec, align, dry=False, report=None):
                     h.seek(s["src_data_start"] + s["src_offset"])
                     remaining = s["packed"]
                     while remaining > 0:
-                        b = h.read(min(1 << 24, remaining))
+                        b = h.read(min(COPY_CHUNK, remaining))
                         if not b:
                             raise SystemExit(f"{s['src_path']}: short read at tensor "
                                              f"{s['name']} (wanted {s['packed']:,} B)")
@@ -2789,7 +2827,7 @@ def cmd_extract(args):
                         h.seek(s["src_data_start"] + s["src_offset"])
                         remaining = s["packed"]
                         while remaining:
-                            b = h.read(min(1 << 24, remaining))
+                            b = h.read(min(COPY_CHUNK, remaining))
                             if not b:
                                 raise SystemExit(f"{s['src_path']}: short read at {n}")
                             out.write(b)
@@ -3394,7 +3432,10 @@ def writer_main(args):
     mg.add_argument("--choose", choices=("min", "a", "b"), default="min",
                     help="which file supplies every tensor; min picks the smaller per tensor")
     mg.add_argument("--prefer", action="append", metavar="GLOB=a|b",
-                    help="force tensors matching GLOB to a side; repeatable, first match wins")
+                    help="force tensors matching GLOB to a side; repeatable, first match wins. "
+                         "The glob is tried first, then the same string as an UNANCHORED regex, so "
+                         "'output.weight' also matches every blk.N.attn_output.weight — anchor it "
+                         "(^output\\.weight$) and read the plan's 'sourced from A N, from B M' line")
     mg.add_argument("--base", choices=("a", "b"), default="a",
                     help="which file's KV metadata the output gets (default: A)")
     mg.add_argument("--set", action="append", metavar="KEY=VALUE",

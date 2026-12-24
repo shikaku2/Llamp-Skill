@@ -114,7 +114,11 @@ class TestReviewPopup(unittest.TestCase):
 
             out = subprocess.run(
                 [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), "--retire", target],
-                env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=180)
+                # LLAMP_GGUF_FETCH=0: the fixture HOME has no pinned-model cache, so the copied
+                # index's own probe would dial out for its sample from inside a plugin test. The
+                # lane's rule is that no unit test opens a socket; the probe then reports NO SAMPLE,
+                # which is a verdict, not a stall.
+                env=dict(os.environ, HOME=str(home), LLAMP_GGUF_FETCH="0"), capture_output=True, text=True, timeout=180)
             self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
             data = json.loads(out.stdout)
             # read the fixture's state AFTER the driver clicked: the right-click retire writes
@@ -229,7 +233,7 @@ class TestReviewPopup(unittest.TestCase):
 
             out = subprocess.run(
                 [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), "--setup-only"],
-                env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=60)
+                env=dict(os.environ, HOME=str(home), LLAMP_GGUF_FETCH="0"), capture_output=True, text=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
             data = json.loads(out.stdout)
             self.assertEqual(data["setupShowCount"], 0,
@@ -274,7 +278,7 @@ class TestReviewPopup(unittest.TestCase):
 
             out = subprocess.run(
                 [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), "--sweep-only"],
-                env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=60)
+                env=dict(os.environ, HOME=str(home), LLAMP_GGUF_FETCH="0"), capture_output=True, text=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
             data = json.loads(out.stdout)
             self.assertEqual(data["sweepShowCount"], 0,
@@ -325,7 +329,7 @@ class TestReviewPopup(unittest.TestCase):
             for flag, key in (("--setup-only", "setupShowCount"), ("--sweep-only", "sweepShowCount")):
                 out = subprocess.run(
                     [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle), flag],
-                    env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=60)
+                    env=dict(os.environ, HOME=str(home), LLAMP_GGUF_FETCH="0"), capture_output=True, text=True, timeout=60)
                 self.assertEqual(out.returncode, 0, out.stdout[-400:] + "\n" + out.stderr[-400:])
                 data = json.loads(out.stdout)
                 self.assertGreaterEqual(data[key], 1,
@@ -380,7 +384,7 @@ class TestReviewPopup(unittest.TestCase):
                 out = subprocess.run(
                     [NODE, str(LANE / "tests" / "_tui_driver.mjs"), str(bundle),
                      "--sidebar-sync", "9"],
-                    env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=120)
+                    env=dict(os.environ, HOME=str(home), LLAMP_GGUF_FETCH="0"), capture_output=True, text=True, timeout=120)
                 self.assertEqual(out.returncode, 0, out.stdout[-600:] + "\n" + out.stderr[-600:])
                 return json.loads(out.stdout)
 
