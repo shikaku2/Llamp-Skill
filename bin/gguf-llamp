@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 """
-gguf-sections — byte accountant and metadata reader for weight files: GGUF **and**
-HuggingFace safetensors (a file or a checkpoint directory, sharded ones included).
-Canonical copy lives in the llamp lane: apps/llamp/bin/gguf-sections, versioned in the
-public repo (github.com/shikaku2/Llamp-Skill), so its bug fixes have history.
-~/.local/bin/gguf-sections is a symlink into it, which is why the command is still on
-PATH; one copy of the file, edited in the lane.
+gguf-llamp — read and WRITE weight files in one program: the byte accountant + metadata
+reader that was `gguf-sections`, and the extract / merge / list / align / dedup writer that
+was `gguf-writer`. Both halves are in this one file now, so the GGUF parser, the quant
+block-geometry table read out of llama.cpp source, and the HTTP range reader are one copy
+shared by reader and writer — `gguf-writer` used to import `gguf-sections` for exactly those
+three, and neither half goes through gguf-py at all, because gguf-py 0.19's GGUFReader
+raises "np.uint32(144) is not a valid GGMLQuantizationType" on a custom-typed file (Agention
+trellis 144-151) and its KV reader flattens a string array to a plain list, losing the
+element type needed to re-serialize the entry.
 
-  gguf-sections FILE|DIR|URL [FILE|DIR|URL …]  per-file section account, every byte accounted
-  gguf-sections --compare A B              same weights? same metadata? where the byte
+Canonical copy lives in the llamp lane: apps/llamp/bin/gguf-llamp, versioned in the public
+repo (github.com/shikaku2/Llamp-Skill), so its bug fixes have history. ~/.local/bin/gguf-llamp
+is a symlink into it, and so are the two older command names `gguf-sections` and
+`gguf-writer`: the CLI below is one CLI, the old invocations keep working, and there is
+still exactly one copy of the code, edited in the lane.
+
+Reader — the gguf-sections half
+-------------------------------
+  gguf-llamp FILE|DIR|URL [FILE|DIR|URL …]  per-file section account, every byte accounted
+  gguf-llamp --compare A B              same weights? same metadata? where the byte
                                            difference actually is
-  gguf-sections --keys FILE|DIR|URL [SUBSTR …] metadata values: GGUF KV keys; for a checkpoint
+  gguf-llamp --keys FILE|DIR|URL [SUBSTR …] metadata values: GGUF KV keys; for a checkpoint
                                            dir every JSON file's dims and the header's
                                            __metadata__, no weights loaded. A dict or list past
                                            FLAT_TABLE (256) entries is answered by its COUNT
@@ -20,19 +31,19 @@ PATH; one copy of the file, edited in the lane.
                                            the fact a reader or a script wants, the 151,643
                                            tokens themselves would bury hidden_size in --keys
                                            and turn --json into 15 MB of them
-  gguf-sections --tensors FILE|DIR|URL [SUBSTR …]  per-tensor table: dims, dtype, offset, size,
+  gguf-llamp --tensors FILE|DIR|URL [SUBSTR …]  per-tensor table: dims, dtype, offset, size,
                                            span, and @file (the absolute byte a patch writes
                                            at: data_start + offset)
-  gguf-sections --same-tensors A B [SUBSTR …]  which tensors are byte-identical between two
+  gguf-llamp --same-tensors A B [SUBSTR …]  which tensors are byte-identical between two
                                            files whose layouts DIFFER — two quants of one
                                            model, a re-export, a before/after an in-place edit.
                                            A differing tensor prints the ABSOLUTE @file byte of
                                            its first difference in each file, and the two byte
                                            values there
-  gguf-sections --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
+  gguf-llamp --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
-  gguf-sections --block-sizes FILE|DIR|URL [SUBSTR …]  quant block geometry: per dtype the
+  gguf-llamp --block-sizes FILE|DIR|URL [SUBSTR …]  quant block geometry: per dtype the
                                            elements, the payload room, the bytes per element the
                                            file's own spans prove, and — where llama.cpp source
                                            is on this box — the elements per block and the block's
@@ -41,10 +52,10 @@ PATH; one copy of the file, edited in the lane.
                                            fits, the account closes tensor by tensor: predicted
                                            packed blocks + alignment padding = the payload region.
                                            A tensor the geometry cannot explain is named
-  gguf-sections --sha FILE|DIR [FILE|DIR …] sha256 over exactly the tensor payload region
+  gguf-llamp --sha FILE|DIR [FILE|DIR …] sha256 over exactly the tensor payload region
                                           (a URL answers with the hub's WHOLE-FILE digest instead
                                           and says so: the payload was never fetched)
-  gguf-sections --json FILE|DIR|URL [--with-tensors]   machine-readable dump (for scripts);
+  gguf-llamp --json FILE|DIR|URL [--with-tensors]   machine-readable dump (for scripts);
                                            --with-tensors forces the per-tensor table even
                                            past the 1000-tensor default cut-off
   a URL wherever a FILE fits       a weight file on a server, read by HTTP byte ranges: the GGUF
@@ -159,11 +170,94 @@ The safetensors layout, as read here
   safetensors dtype names are strings in the header (F32/BF16/F16/F64/I64/I32/I16/I8/
   U64/U32/U16/U8/BOOL/F8_E4M3/F8_E5M2), so no enum lookup is involved; an unrecognised
   name is reported as unknown rather than counted as 0 bytes.
+
+Writer — the gguf-writer half
+---------------------------
+  gguf-llamp extract SRC OUT [PATTERN …]        copy matching tensors (all if none) into ONE
+                                           new GGUF. Metadata is re-serialized entry for entry
+                                           from SRC; nothing is dequantized, so a tensor's
+                                           bytes are bit-identical to the source's
+  gguf-llamp extract SRC DIR --each [PATTERN …] one file per tensor, into DIR. Default format
+                                           is GGUF (full metadata + that one tensor), so each
+                                           file is a self-describing, readable GGUF;
+                                           `--raw` writes payload bytes to <name>.bin instead
+                                           and names the dtype/dims in --report
+  gguf-llamp merge A B OUT                      "frankenstein": per tensor NAME, take the
+                                           bytes from whichever file stores it smaller
+                                           (--choose a|b forces one side; --prefer GLOB=A|B
+                                           overrides per pattern). Tensor names, dims and
+                                           element counts must match between A and B, and each
+                                           tensor's packed size must fit the room its own file
+                                           gives it — that check is what makes a splice safe
+                                           instead of lucky
+  gguf-llamp list SRC [PATTERN …]               the tensor table a script can consume
+                                           (name, dtype, dims, elems, packed bytes, @file)
+  gguf-llamp align SRC [--check N] [--to N] [--out FILE]
+                                           what alignment the file REALLY has: the declared
+                                           general.alignment and the layout the payload
+                                           physically uses, side by side, with a verdict
+                                           against N (default 4096). --to N corrects it —
+                                           a 4-byte metadata relabel when the bytes already
+                                           satisfy N, otherwise a full tensor relayout on the
+                                           new grid (atomic .part rename; tensor bytes never
+                                           move when nothing about them has to)
+  gguf-llamp dedup A B [--quick] [--block N]
+                                           what a btrfs deduper could reclaim between two
+                                           GGUFs: shared tensors compared byte for byte, then
+                                           the grid arithmetic of what duperemove can actually
+                                           submit. A byte-identical tensor whose two copies sit
+                                           at different block residues is INVISIBLE to a
+                                           block-grid deduper — that loss is what a file's
+                                           alignment decides, and `align --to 4096` is the fix
+
+Remote sources: SRC (and either merge side) may be an http(s):// address, or a comma-separated
+list of them for a split repo's shards. The header arrives as a growing window of Range GETs and
+tensor payloads are fetched by byte range — so `extract URL OUT blk.0.ssm_*` transfers only the
+tensors it names, and `merge LOCAL REMOTE --dry-run` computes a whole plan over gigabytes it
+never downloads. Hugging Face gated repos are served from the HF CLI's token cache (or HF_TOKEN),
+sent to huggingface.co and never to the CDN the redirect resolves to.
+
+Required metadata edits (the only automatic ones, and they are reported):
+  * a KV key whose STRING-ARRAY entries are tensor names of the declaring file is a per-tensor
+    property list — Agention's `prism.hadamard.weight_names` says "these tensors are stored in
+    the Hadamard-rotated basis". Any such list is filtered to the tensors the output actually
+    keeps AND took from the file that declared the list, because a tensor spliced in from the
+    other file does not share that property: 18 experts taken unrotated from an IQ file that is
+    listed as rotated is a garbage-producing model, not a smaller one.
+  * llama.cpp's shard keys — `split.count`, `split.no`, `split.tensors.count` and the per-tensor
+    `split.tensors` membership list — describe a MULTI-file load. A single output file gets
+    split.count=0, split.no=0, a matching split.tensors.count, and no split.tensors list; keys the
+    file never declared are not invented, so an unsplit GGUF keeps its empty metadata
+Everything else survives byte-identical. `--set KEY=VALUE` adds or overrides any key;
+`--keep-tensor-lists` skips the filtering (a foot-gun, so it prints what it is leaving).
+
+  --align N        alignment for the new tensor layout (default: the source's general.alignment,
+                   else GGUF's 32). Offsets are recomputed and padded, never reused blindly
+  --report CSV     per-tensor record of the choices and the offsets written
+  --dry-run        compute the layout and print the plan; write nothing
+
+Alignment, why it is worth a command: the declared `general.alignment` and the layout the file
+physically uses are TWO facts, and nothing upstream checks that they agree — gguf-py validates
+the key's type and power-of-two, then pads to whatever value it likes, so a file can declare 4096
+and be laid out on 32 (or declare 32 and be laid out on 4096, which `align` repairs by touching
+only the four value bytes). What the number is worth downstream: llama.cpp's mmap disables itself
+when the tensor data section is not page-aligned, per-tensor mmap needs every tensor start on the
+page, and a block-grid dedupe tool (duperemove) can only see a shared tensor when the two copies
+start at the same residue mod its block size — which a 32-aligned model and a 4096-aligned model
+of one base model will not do. `align --to 4096` fixes the first two; `dedup` measures the third
+and says which command unlocks it.
+
+Streaming: the header is read as a bounded prefix (a 120 GB file's header is ~11 MB), and
+tensor payloads are copied in chunks, so nothing here loads a whole model into RAM — an
+earlier version did `open(path).read()` and swapped 90 GB.
 """
 
+import argparse
 import contextlib
+import fnmatch
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -171,8 +265,16 @@ import struct
 import sys
 import urllib.error
 import urllib.request
-from urllib.parse import urljoin, urlsplit
 from fractions import Fraction
+from math import gcd
+from urllib.parse import urljoin, urlsplit
+
+# One CLI for both halves. `PROG` is the name the caller typed, so a usage line, a refusal, or
+# the `run: …` suggestion `dedup` prints names the command the user can actually paste.
+PROG = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "gguf-llamp"
+# The writer verbs. A first argument that is not one of these, and not a `--reader-mode`, is a
+# FILE|DIR|URL and goes to the reader half — which is exactly what `gguf-sections` did.
+WRITER_VERBS = ("extract", "merge", "frankenstein", "list", "align", "dedup")
 
 # Fallback snapshot of enum ggml_type (llama.cpp ggml/include/ggml.h, read 2026-11-29,
 # GGML_TYPE_COUNT = 44). Used only when ggml.h cannot be found.
@@ -222,7 +324,7 @@ def ggml_h_candidates():
     this list, and among these hits the caller keeps the header with the MOST enum entries.
     A miss is not an error: the built-in enum table above answers every type this build has
     ever emitted, and only a NEW dtype number shows up as an unresolved integer - which is
-    what `selftests/gguf-sections.py` checks, so drift is visible, not silent.
+    what `selftests/gguf-llamp.py` checks, so drift is visible, not silent.
 
     The bound is on the TOTAL list, never per pattern. Measured 2026-12-02 on a box with 16
     headers under $HOME: `sorted(glob)[:4]` per pattern returned the four alphabetically-first
@@ -1321,7 +1423,7 @@ def payload_note(d):
     if r:
         return f"NOT FETCHED, and this remote read deliberately did not: {r['fetched']:,} B of " \
                f"{r['total']:,} B came off the server"
-    return f"gguf-sections --sha {d['path']} to hash"
+    return f"{PROG} --sha {d['path']} to hash"
 
 
 def report(d):
@@ -1460,8 +1562,8 @@ def compare(pa, pb):
                 print(f"  whole-file sha256: not comparable, {label} — {why}")
 
     if ha is not None and hb is not None and not (same_tensors and ha == hb):
-        print("  (whole-file answers are False the moment a layout differs. For two quants of "
-              "one model, gguf-sections --same-tensors A B [SUBSTR] says which tensors still "
+        print(f"  (whole-file answers are False the moment a layout differs. For two quants of "
+              f"one model, {PROG} --same-tensors A B [SUBSTR] says which tensors still "
               "match byte for byte.)")
     print(f"  size difference: {b['size'] - a['size']:+d} B")
     labels = [("KV metadata", "kv_cost"), ("tensor-info", "ti_bytes"),
@@ -2021,27 +2123,1171 @@ def groups(d, subs):
         print(f"    {g}.{tail:26} {parts}")
 
 
-USAGE = ("usage: gguf-sections FILE|DIR|URL… | --compare A B | --same-tensors A B [SUBSTR…] | "
-         "--keys FILE|DIR|URL [SUBSTR…] | --tensors FILE|DIR|URL [SUBSTR…] | "
-         "--groups FILE|DIR|URL [SUBSTR…] | --block-sizes FILE|DIR|URL [SUBSTR…] | "
-         "--sha FILE|DIR… (a URL gives the hub's whole-file "
-         "digest, not a payload hash) | --json FILE|DIR|URL")
+GGUF_MAGIC = b"GGUF"
+# GGUF v3 value-type codes, in the order the spec uses (this is what CODE's struct codes mean:
+# 0 is UINT8 and 7 is BOOL — an earlier draft numbered them from BOOL and wrote a UINT16 wherever
+# it meant UINT32, which a foreign reader rejects)
+KV_UINT8, KV_INT8, KV_UINT16, KV_INT16, KV_UINT32, KV_INT32, KV_FLOAT32, KV_BOOL, \
+    KV_STRING, KV_ARRAY, KV_UINT64, KV_INT64, KV_FLOAT64 = range(13)
+KV_STR, KV_ARR, KV_U32, KV_I32, KV_F32 = KV_STRING, KV_ARRAY, KV_UINT32, KV_INT32, KV_FLOAT32
+KV_U64, KV_I64, KV_F64 = KV_UINT64, KV_INT64, KV_FLOAT64
+INT_TYPES = (KV_BOOL, KV_UINT8, KV_INT8, KV_UINT16, KV_INT16, KV_UINT32, KV_INT32,
+             KV_UINT64, KV_INT64)
+PAGE = 4096
 
 
-def main():
-    args = sys.argv[1:]
-    if not args:
-        raise SystemExit(USAGE)
+# -------------------------------------------------------------------------------- remote sources
+# A URL is accepted wherever a FILE is (extract, merge, list, align). The layout comes from a
+# growing window of GET-Range reads — the same http_head/http_range the reader half above uses to
+# read remote anatomy without transferring gigabytes — and payloads stream through RemoteFile: the
+# copy loop seeks to a tensor's byte range and reads exactly that, so `extract URL OUT blk.0.ssm_*`
+# transfers the tensors named and nothing else. That is the whole point: the 26 GB PLE table and a
+# 60 GB expert tower never cross the wire when you asked for one attention tensor. The hub token is
+# the reader half's own (hub_token, gated to hub hosts by hub_headers and stripped on the CDN hop),
+# so the writer half passes no headers of its own.
+
+
+class RemoteFile:
+    """seek()/read()/close() over HTTP Range requests — the interface build_model's copy loop
+    already speaks. Every read is one Range GET through http_range/checked_range above, so a short
+    or truncated answer is an error there, not a silent zero here, exactly as for a local file
+    that lies about its size."""
+
+    def __init__(self, url):
+        self.url, self.pos = url, 0
+        self.total = http_head(url)[0]
+
+    def seek(self, p):
+        self.pos = p
+
+    def tell(self):
+        return self.pos
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.total - self.pos
+        take = min(n, max(0, self.total - self.pos))
+        if take == 0:
+            return b""
+        return http_range(self.url, self.pos, self.pos + take - 1)
+
+
+def open_source(path):
+    """A local handle or a RemoteFile — one interface, so the copy loop is identical for both and
+    the byte-identity guarantee the selftest asserts holds for a remote source in the same terms."""
+    return RemoteFile(path) if is_url(path) else open(path, "rb")
+
+
+# First header window for a remote read, doubled until the account parses. A named constant so the
+# selftest can shrink it and prove the growth path with a fixture file instead of a 100 GB one.
+WINDOW0 = 1 << 20
+
+
+# ---------------------------------------------------------------- geometry / dtype
+def dtype_name(dt):
+    return DTYPE_NAME.get(dt, f"type{dt}")
+
+
+def packed_len(ne, dt):
+    """Packed payload bytes for `ne` elements of dtype id `dt`, from the geometry table.
+    Flat types are ne*size; quantized types are ceil-free whole blocks (llama.cpp requires a
+    whole number of blocks, so a remainder is an error, not a partial block)."""
+    name = dtype_name(dt)
+    if name in FLAT_BYTES:
+        return ne * FLAT_BYTES[name]
+    geo = BLOCK_GEOMETRY.get(name)
+    if geo is None:
+        raise SystemExit(f"dtype {name} (id {dt}): no block geometry on this box — teach it to "
+                         f"{PROG} --block-sizes before splicing tensors of this type")
+    elems, block = geo
+    if ne % elems:
+        raise SystemExit(f"{name}: {ne} elements is not a whole number of {elems}-element blocks")
+    return (ne // elems) * block
+
+
+def nelems(dims):
+    n = 1
+    for d in dims:
+        n *= d
+    return n
+
+
+# ---------------------------------------------------------------- GGUF KV, typed
+def read_value(f, vtype):
+    """(bytes, value, elem_type) for one KV value. Arrays keep their element type: gguf-py and
+    the reader half's _read_value both flatten a string array to a plain list, which makes it
+    impossible to re-serialize the entry byte-exactly afterwards. An array of arrays stores its
+    items as (sub_elem_type, sub_list) pairs, which is what enc_kv_entry expects back."""
+    if vtype == KV_STR:
+        raw, n = _read_string(f)
+        return 8 + n, raw.decode("utf-8", "replace"), None
+    if vtype == KV_ARR:
+        et = struct.unpack("<I", f.read(4))[0]
+        count = struct.unpack("<Q", f.read(8))[0]
+        cost, items = 12, []
+        for _ in range(count):
+            c, v, it = read_value(f, et)
+            cost += c
+            items.append((it, v) if et == KV_ARR else v)
+        return cost, items, et
+    if vtype not in FIXED:
+        raise SystemExit(f"unsupported GGUF KV value type {vtype}")
+    n = FIXED[vtype]
+    return n, struct.unpack(CODE[vtype], f.read(n))[0], None
+
+
+def enc_string(s):
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def enc_value(vtype, et, value):
+    """Serialize one KV value (without its key/type prefix) exactly as GGUF v3 stores it."""
+    if vtype == KV_STR:
+        return enc_string(value)
+    if vtype == KV_ARR:
+        out = bytearray(struct.pack("<I", et) + struct.pack("<Q", len(value)))
+        for it in value:
+            if et == KV_ARR:                       # nested array: (elem_type, items) pair
+                sub_et, sub_items = it
+                out += enc_value(KV_ARR, sub_et, sub_items)
+            elif et == KV_STR:
+                out += enc_string(it)
+            else:
+                out += struct.pack(CODE[et], it)
+        return bytes(out)
+    return struct.pack(CODE[vtype], value)
+
+
+def enc_kv_entry(key, vtype, et, value):
+    """One full KV entry. `et` is the array's element type, ignored for non-arrays."""
+    out = bytearray(enc_string(key)) + struct.pack("<I", vtype)
+    if vtype == KV_ARR and et == KV_ARR:
+        # nested: every item is itself an (elem_type, items) pair
+        out += struct.pack("<I", KV_ARR) + struct.pack("<Q", len(value))
+        for sub_et, sub_items in value:
+            out += struct.pack("<I", sub_et) + struct.pack("<Q", len(sub_items))
+            for it in sub_items:
+                out += enc_string(it) if sub_et == KV_STR else struct.pack(CODE[sub_et], it)
+    else:
+        out += enc_value(vtype, et, value)
+    return bytes(out)
+
+
+def kv_get(kv, key, default=None):
+    for k, vt, et, v in kv:
+        if k == key:
+            return v
+    return default
+
+
+def kv_set(kv, key, vtype, value, et=None, preserve_type=True):
+    """Replace in place (keeping position), else append. Returns True when it replaced.
+    Replacing keeps the declared value type unless preserve_type is off, so overriding
+    `general.file_type` (a U32 in llama.cpp) does not silently turn it into an I64."""
+    for i, (k, vt, e, v) in enumerate(kv):
+        if k == key:
+            if preserve_type:
+                if vt in INT_TYPES and isinstance(value, int):
+                    pass
+                elif vt == KV_F32 and isinstance(value, (int, float)):
+                    value = float(value)
+                elif vt == KV_STR:
+                    value = str(value)
+                else:
+                    raise SystemExit(f"{key}: already type {vt}, cannot store {value!r} there")
+                kv[i] = (k, vt, e, value)
+            else:
+                kv[i] = (key, vtype, et, value)
+            return True
+    kv.append((key, vtype, et, value))
+    return False
+
+
+def kv_drop(kv, key):
+    before = len(kv)
+    kv[:] = [e for e in kv if e[0] != key]
+    return before - len(kv)
+
+
+def parse_scalar(text):
+    """Guess the KV type for a --set value, so `--set general.file_type=0` is an int, not a string."""
+    low = text.lower()
+    if low in ("true", "false"):
+        return KV_BOOL, low == "true"
+    try:
+        return KV_I64, int(text)
+    except ValueError:
+        pass
+    try:
+        return KV_F32, float(text)
+    except ValueError:
+        pass
+    return KV_STR, text
+
+
+# ---------------------------------------------------------------- GGUF header
+class Model:
+    """A GGUF file (or a directory of its shards) parsed to the header only: KV + tensor-info.
+    Payload bytes are never read here, only their declared offsets and spans."""
+    path: str
+    shards: list          # [{path, data_start, size}]
+    kv: list              # [(key, vtype, elem_type, value)] from the FIRST shard / whole file
+    tensors: dict         # name -> (dims, dtype_id, offset, shard_index, packed_len, span)
+    order: list           # tensor-name order in the declaring file
+    version: int
+    align: int
+    src_version: int
+
+    def __init__(self, path):
+        self.path = path
+        shard_paths = self._shard_paths(path)
+        if not shard_paths:
+            raise SystemExit(f"{path}: no GGUF file found (magic 'GGUF' is what selects it)")
+        self.shards = []
+        self.headers = []
+        self.tensors = {}
+        for si, sp in enumerate(shard_paths):
+            hdr = self._read_header(sp)
+            self.headers.append(hdr)
+            self.shards.append({"path": sp, "data_start": hdr["data_start"],
+                                "size": hdr["size"], "version": hdr["version"],
+                                "n_tensors": hdr["n_tensors"], "align": hdr["align"]})
+            for name, (dims, dt, off) in hdr["tensors"].items():
+                if name in self.tensors:
+                    raise SystemExit(f"{name}: declared by two shards of {path} "
+                                     f"(a split GGUF's shards are disjoint, not a union)")
+                ne = nelems(dims)
+                packed = packed_len(ne, dt)
+                self.tensors[name] = (dims, dt, off, si, packed, ne)
+        first = self.headers[0]
+        self.kv = first["kv"]
+        self.order = []
+        seen = set()
+        for hdr in self.headers:                # a split model's order continues across shards
+            for n in hdr["order"]:
+                if n not in seen:
+                    self.order.append(n)
+                    seen.add(n)
+        self.version = 3
+        self.src_version = first["version"]
+        self.align = max(s["align"] for s in self.shards)
+        self.shard_gcd = {}                     # observed offset grid per shard (≥ declared)
+        for si in range(len(self.shards)):
+            g = 0
+            for t in self.tensors.values():
+                if t[3] == si:
+                    g = gcd(g, t[2])
+            self.shard_gcd[si] = g
+        self._fill_spans()
+
+    @staticmethod
+    def _shard_paths(path):
+        if is_url(path):
+            # One URL, or a comma-separated set for a sharded remote repo (llama.cpp splits a
+            # model across files; each URL is read by header, and a tensor declared twice is
+            # still refused — the shards of a split are a disjoint union, not a merge).
+            urls = [u.strip() for u in path.split(",") if u.strip()]
+            if not urls:
+                raise SystemExit(f"{path}: no URL given")
+            return urls
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                if f.read(4) != GGUF_MAGIC:
+                    raise SystemExit(f"{path}: not a GGUF (magic is not 'GGUF'). A .safetensors "
+                                     f"directory is a different format: {PROG} reads those")
+            return [path]
+        if os.path.isdir(path):
+            out = []
+            for name in sorted(os.listdir(path)):
+                p = os.path.join(path, name)
+                if not os.path.isfile(p):
+                    continue
+                try:
+                    with open(p, "rb") as f:
+                        if f.read(4) == GGUF_MAGIC:
+                            out.append(p)
+                except OSError:
+                    continue
+            return out
+        raise SystemExit(f"{path}: not a file or a directory")
+
+    @staticmethod
+    def _parse_header(f, path, size):
+        """Parse version, KV, tensor-info, alignment, data_start from an open byte source.
+        `size` is the file's declared total — stat for a local file, `x-linked-size` from a HEAD
+        for a remote one — and `f` may be a BytesIO holding only a fetched window: struct errors
+        out of a truncated window are how the remote reader knows to fetch more."""
+        if f.read(4) != GGUF_MAGIC:
+            raise SystemExit(f"{path}: not a GGUF")
+        version = struct.unpack("<I", f.read(4))[0]
+        if version not in (2, 3):
+            raise SystemExit(f"{path}: GGUF version {version} (this writer emits version 3)")
+        n_tensors = struct.unpack("<Q", f.read(8))[0]
+        n_kv = struct.unpack("<Q", f.read(8))[0]
+        kv = []
+        for _ in range(n_kv):
+            raw, klen = _read_string(f)
+            key = raw.decode("utf-8", "replace")
+            vtype = struct.unpack("<I", f.read(4))[0]
+            cost, value, et = read_value(f, vtype)
+            kv.append((key, vtype, et, value))
+        tensors, order = {}, []
+        for _ in range(n_tensors):
+            raw, klen = _read_string(f)
+            name = raw.decode("utf-8", "replace")
+            nd = struct.unpack("<I", f.read(4))[0]
+            dims = list(struct.unpack(f"<{nd}Q", f.read(8 * nd)))
+            dt = struct.unpack("<I", f.read(4))[0]
+            off = struct.unpack("<Q", f.read(8))[0]
+            tensors[name] = (dims, dt, off)
+            order.append(name)
+        ti_end = f.tell()
+        declared = kv_get(kv, "general.alignment")
+        align = declared if isinstance(declared, int) and declared > 0 else 32
+        data_start = ti_end + (-ti_end % align)
+        # A zero-tensor shard (the tokenizer/metadata file of a split repo) legitimately ends at
+        # its KV: the aligned data_start runs past EOF because there is no payload region at all.
+        # Anything WITH tensors must really have the room it declares.
+        if data_start > size and n_tensors:
+            raise SystemExit(f"{path}: tensor-info ends at {ti_end:,} B but the file is "
+                             f"{size:,} B — truncated, or the alignment guess is wrong")
+        return dict(version=version, kv=kv, tensors=tensors, order=order, ti_end=ti_end,
+                    align=align, data_start=data_start, size=size, n_tensors=n_tensors)
+
+    @staticmethod
+    def _read_header(path):
+        """Parse version, KV, tensor-info, alignment, data_start. Reads only the header region —
+        for a URL, a growing window of Range GETs that stops as soon as the account parses."""
+        if is_url(path):
+            total = http_head(path)[0]
+            window = min(total, WINDOW0)
+            while True:
+                try:
+                    buf = http_range(path, 0, window - 1)
+                    return Model._parse_header(io.BytesIO(buf), path, total)
+                except (struct.error, ValueError):
+                    if window >= total:
+                        raise SystemExit(f"{path}: header does not parse within its {total:,} bytes")
+                    window = min(total, window * 2)
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            return Model._parse_header(f, path, size)
+
+    def _fill_spans(self):
+        """Each tensor's ROOM in its source file: the gap to the next tensor's start (its span,
+        = packed blocks + the 0..align-1 pad the writer inserted). The last tensor's room runs
+        to EOF. Used to prove a packed size really fits, without reading the payload."""
+        by_shard = {}
+        for name, (dims, dt, off, si, packed, ne) in self.tensors.items():
+            by_shard.setdefault(si, []).append((off, name))
+        self.spans = {}
+        for si, rows in by_shard.items():
+            rows.sort()
+            end = self.shards[si]["size"] - self.shards[si]["data_start"]
+            for i, (off, name) in enumerate(rows):
+                nxt = rows[i + 1][0] if i + 1 < len(rows) else end
+                self.spans[name] = nxt - off
+
+    def name_set(self):
+        return set(self.tensors)
+
+    def source_of(self, name):
+        dims, dt, off, si, packed, ne = self.tensors[name]
+        sh = self.shards[si]
+        return dict(path=sh["path"], shard=si, data_start=sh["data_start"], offset=off,
+                    packed=packed, dims=dims, dtype=dt, nelems=ne, span=self.spans[name])
+
+    def check_fit(self, name):
+        """The safety property: the packed size must fit the room the file gives the tensor, and
+        the room minus the alignment must not exceed it (otherwise the file's own layout disagrees
+        with the geometry table and a splice would copy the wrong number of bytes). The alignment
+        used is max(declared, observed offset gcd): a file that declares 32 but actually spaces
+        tensors on 4096 reserves gaps the declared key cannot explain, and that is a metadata bug
+        for `align` to fix, not a geometry failure that should block reading the bytes."""
+        s = self.source_of(name)
+        eff = max(self.shards[s["shard"]]["align"], self.shard_gcd.get(s["shard"], 0))
+        lo = s["span"] - eff + 1
+        if not (lo <= s["packed"] <= s["span"]):
+            raise SystemExit(f"{self.path}: {name} — geometry says {s['packed']:,} B packed, "
+                             f"the file gives {s['span']:,} B of room "
+                             f"(allowed {lo:,}..{s['span']:,}); refusing to copy it")
+        return s
+
+    # ---------------------------------------------------------------- alignment facts
+    def layout_facts(self):
+        """Declared alignment + what the payload layout PHYSICALLY is, per shard. The key can
+        lie: gguf-py validates `general.alignment`'s type and power of two but never checks the
+        layout against it, and a hand-written file can declare anything. Every alignment claim
+        here is derived from the bytes, not from the key."""
+        declared = kv_get(self.kv, "general.alignment")
+        rows = []
+        for si, sh in enumerate(self.shards):
+            offs = [t[2] for t in self.tensors.values() if t[3] == si]
+            g = 0
+            for o in offs:
+                g = gcd(g, o)
+            rows.append(dict(path=sh["path"], ti_end=self.headers[si]["ti_end"],
+                             data_start=sh["data_start"], size=sh["size"],
+                             n_tensors=len(offs), stored_gcd=g))
+        return dict(declared=declared, key_present=isinstance(declared, int) and declared > 0,
+                    effective=self.align, shards=rows)
+
+    def matches_align(self, target):
+        """True when this file IS a GGUF laid out as if written with general.alignment = target:
+        the key declares it, every tensor offset is a multiple of it, and each shard's payload
+        starts exactly where a reader that re-derives the data offset from the tensor-info end
+        would look. A mismatch here is what makes mmap degrade or break, and what hides shared
+        tensors from a block-grid deduper."""
+        lay = self.layout_facts()
+        if not lay["key_present"]:
+            # an absent key IS a GGUF written with alignment 32 — that is the spec default
+            if target != 32:
+                return False, "no general.alignment key (the GGUF default is 32)"
+        elif lay["declared"] != target:
+            return False, f"declares general.alignment = {lay['declared']}"
+        for row in lay["shards"]:
+            if row["n_tensors"] and row["stored_gcd"] % target:
+                return False, (f"{row['path']}: tensor offsets have gcd {row['stored_gcd']}, "
+                               f"not multiples of {target}")
+            want = align_up(row["ti_end"], target)
+            if row["data_start"] != want:
+                return False, (f"{row['path']}: payload starts at {row['data_start']:,} B but a "
+                               f"reader with alignment {target} would look at {want:,} B")
+        return True, ""
+
+    def grid_facts(self, grid=PAGE):
+        """How many tensor STARTS (absolute file offsets, data-region start included) sit on a
+        `grid`-byte boundary — the visibility a block-grid deduper has of this file."""
+        off = sum(1 for _n, (_d, _dt, o, si, _p, _ne) in self.tensors.items()
+                  if (self.shards[si]["data_start"] + o) % grid)
+        return dict(on_grid=len(self.tensors) - off, off_grid=off,
+                    data_start_on_grid=all(s["data_start"] % grid == 0 for s in self.shards))
+
+
+# ---------------------------------------------------------------- alignment helpers
+def is_pow2(n):
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def align_up(x, n):
+    return x + (-x % n)
+
+
+# ---------------------------------------------------------------- tensor selection
+def match(names, patterns, regex=False, invert=False):
+    if not patterns:
+        return list(names)
+    out = []
+    for n in names:
+        hit = False
+        for p in patterns:
+            if regex:
+                if re.search(p, n):
+                    hit = True
+                    break
+            elif fnmatch.fnmatch(n, p) or fnmatch.fnmatch(os.path.basename(n), p):
+                hit = True
+                break
+        if hit != invert:
+            out.append(n)
+    return out
+
+
+# ---------------------------------------------------------------- writing
+def sanitize(name):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+
+
+def build_model(out_path, version, kv, spec, align, dry=False, report=None):
+    """spec: list of dicts(name, dims, dtype, src_path, src_data_start, src_offset, packed).
+    Writes header + KV + tensor-info + padded payload, recomputing every offset. Returns
+    (total_bytes, [(name, offset, packed)]) so the caller can report and re-read it."""
+    offs, pos = [], 0
+    for s in spec:
+        pos += (-pos) % align
+        offs.append(pos)
+        pos += s["packed"]
+    # The copy loop pads AFTER every tensor, including the last one (that is what llama.cpp's
+    # writer does), so the file's true length is `pos` rounded up once more. An earlier version
+    # reported `pos` here and the printed size was up to align-1 bytes short of the file — fine
+    # at align=32, loud at align=4096.
+    data_total = pos + (-pos) % align
+    ti = bytearray()
+    for s, off in zip(spec, offs):
+        ti += enc_string(s["name"]) + struct.pack("<I", len(s["dims"]))
+        for d in s["dims"]:
+            ti += struct.pack("<Q", d)
+        ti += struct.pack("<I", s["dtype"]) + struct.pack("<Q", off)
+    kv_bytes = b"".join(enc_kv_entry(*e) for e in kv)
+    ti_end = 24 + len(kv_bytes) + len(ti)
+    pad = (-ti_end) % align
+    total = ti_end + pad + data_total
+
+    if report:
+        import csv
+        with open(report, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "dtype", "dims", "elems", "packed_bytes", "offset",
+                        "src_file", "src_offset", "src_span"])
+            for s, off in zip(spec, offs):
+                w.writerow([s["name"], dtype_name(s["dtype"]), "x".join(map(str, s["dims"])),
+                            s.get("nelems", nelems(s["dims"])), s["packed"], off,
+                            s["src_path"], s["src_offset"], s.get("src_span", "")])
+
+    if dry:
+        return total, [(s["name"], offs[i], s["packed"]) for i, s in enumerate(spec)]
+
+    tmp = out_path + ".part"
+    try:
+        with open(tmp, "wb") as out:
+            out.write(GGUF_MAGIC + struct.pack("<I", version) + struct.pack("<Q", len(spec))
+                      + struct.pack("<Q", len(kv)))
+            out.write(kv_bytes)
+            out.write(ti)
+            out.write(b"\x00" * pad)
+            handles = {}
+            try:
+                for s in spec:
+                    h = handles.get(s["src_path"])
+                    if h is None:
+                        h = handles[s["src_path"]] = open_source(s["src_path"])
+                    h.seek(s["src_data_start"] + s["src_offset"])
+                    remaining = s["packed"]
+                    while remaining > 0:
+                        b = h.read(min(1 << 24, remaining))
+                        if not b:
+                            raise SystemExit(f"{s['src_path']}: short read at tensor "
+                                             f"{s['name']} (wanted {s['packed']:,} B)")
+                        out.write(b)
+                        remaining -= len(b)
+                    padn = (-s["packed"]) % align
+                    if padn:
+                        out.write(b"\x00" * padn)
+            finally:
+                for h in handles.values():
+                    h.close()
+    except BaseException as exc:
+        # A half-written model is 60 GB of nothing: an interrupted run (Ctrl-C, an OOM kill, a
+        # full disk) must not leave it on the drive. --keep-part equivalent: GGUF_WRITER_KEEP_PART=1
+        # keeps it for debugging the failure itself.
+        if os.environ.get("GGUF_WRITER_KEEP_PART") != "1":
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+    os.replace(tmp, out_path)
+    return total, [(s["name"], offs[i], s["packed"]) for i, s in enumerate(spec)]
+
+
+def spec_from(model, name):
+    s = model.check_fit(name)
+    return dict(name=name, dims=s["dims"], dtype=s["dtype"], src_path=s["path"],
+                src_data_start=s["data_start"], src_offset=s["offset"], packed=s["packed"],
+                nelems=s["nelems"], src_span=s["span"])
+
+
+# ---------------------------------------------------------------- required metadata edits
+def tensor_name_arrays(kv, names):
+    """KV entries that are string arrays whose members look like tensor names of `model` — i.e.
+    per-tensor property lists. Returns [(key, index, vtype, matched_fraction)]."""
+    out = []
+    for i, (k, vt, et, v) in enumerate(kv):
+        if vt != KV_ARR or et != KV_STR or not isinstance(v, list) or not v:
+            continue
+        hits = sum(1 for it in v if isinstance(it, str) and it in names)
+        if hits >= max(2, len(v) * 0.5):
+            out.append((k, i, et, len(v), hits))
+    return out
+
+
+def filter_tensor_lists(kv, model, kept_from_base):
+    """Drop entries of per-tensor lists that the output does not keep *as base-sourced bytes*."""
+    edits = []
+    base_names = model.name_set()
+    for key, idx, et, n, hits in tensor_name_arrays(kv, base_names):
+        _, vt, _, old = kv[idx]
+        new = [it for it in old if it in kept_from_base]
+        if new != list(old):
+            kv[idx] = (key, vt, et, new)
+            edits.append((key, len(old), len(new), sorted(set(old) - set(new))))
+    return edits
+
+
+SPLIT_KEYS = ("split.count", "split.no", "split.tensors", "split.tensors.count", "general.split")
+
+
+def normalize_split_keys(kv, n_tensors):
+    """The output is ONE file, so the keys that describe a multi-shard load are corrected rather
+    than carried over: llama.cpp reads `split.count`/`split.no`/`split.tensors.count` and the
+    per-tensor `split.tensors` list to assemble a model from shards, and a stale list would send a
+    loader looking for shard files that do not exist. Only keys the file already declared are
+    touched (an unsplit GGUF has none, and inventing them would be a change nothing asked for);
+    existing value types are preserved."""
+    have = {k for k, _, _, _ in kv}
+    touched = []
+    if "split.count" in have:
+        kv_set(kv, "split.count", KV_I32, 0)
+        touched.append("split.count -> 0")
+    if "split.no" in have:
+        kv_set(kv, "split.no", KV_I32, 0)
+        touched.append("split.no -> 0")
+    if "split.tensors.count" in have:
+        kv_set(kv, "split.tensors.count", KV_U32, n_tensors)
+        touched.append(f"split.tensors.count -> {n_tensors}")
+    if kv_drop(kv, "split.tensors"):
+        touched.append("split.tensors dropped (shard membership list)")
+    kv_drop(kv, "general.split")          # a legacy shard-name key, same problem
+    return touched
+
+
+# ---------------------------------------------------------------- commands
+def cmd_extract(args):
+    model = Model(args.src)
+    names = match([n for n in model.order if n in model.tensors], args.patterns,
+                  regex=args.regex, invert=args.invert)
+    if not names:
+        raise SystemExit(f"no tensor in {args.src} matches {args.patterns}")
+
+    base_kv = list(model.kv)
+    if args.keep_tensor_lists:
+        print(f"  NOTE --keep-tensor-lists: per-tensor metadata lists stay as declared; tensors "
+              f"left out of the output may still be named in them")
+        edits = []
+    else:
+        edits = filter_tensor_lists(base_kv, model, set(names))
+    for key, n, kept, dropped in edits:
+        print(f"  metadata edited: {key} {n} -> {kept} names "
+              f"(dropped {len(dropped)}, e.g. {dropped[:3]})")
+    split_edits = normalize_split_keys(base_kv, 1 if args.each else len(names))
+    for note in split_edits:
+        print(f"  metadata edited: {note}")
+    if args.align:
+        kv_set(base_kv, "general.alignment", KV_U32, args.align)
+    align = args.align or model.align
+
+    if args.each:
+        if not args.dry_run:
+            os.makedirs(args.out, exist_ok=True)
+        total = 0
+        for n in names:
+            s = spec_from(model, n)
+            if args.raw:
+                target = os.path.join(args.out, sanitize(n) + ".bin")
+                if not args.dry_run:
+                    with open(target, "wb") as out, open_source(s["src_path"]) as h:
+                        h.seek(s["src_data_start"] + s["src_offset"])
+                        remaining = s["packed"]
+                        while remaining:
+                            b = h.read(min(1 << 24, remaining))
+                            if not b:
+                                raise SystemExit(f"{s['src_path']}: short read at {n}")
+                            out.write(b)
+                            remaining -= len(b)
+                total += s["packed"]
+            else:
+                kv1 = list(base_kv)
+                if not args.keep_tensor_lists:
+                    filter_tensor_lists(kv1, model, {n})   # each file names only its own tensor
+                normalize_split_keys(kv1, 1)               # this file holds exactly one tensor
+                kv_set(kv1, "general.name", KV_STR, n)
+                total += build_model(os.path.join(args.out, sanitize(n) + ".gguf"),
+                                     model.src_version, kv1, [s], align, dry=args.dry_run)[0]
+        if args.report:
+            import csv
+            with open(args.report, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["name", "dtype", "dims", "elems", "packed_bytes", "src_offset"])
+                for n in names:
+                    s = spec_from(model, n)
+                    w.writerow([n, dtype_name(s["dtype"]), "x".join(map(str, s["dims"])),
+                                s["nelems"], s["packed"], s["src_offset"]])
+        print(f"extract: {len(names)} tensors from {args.src} -> {args.out}/ "
+              f"({'raw .bin' if args.raw else 'one GGUF per tensor'})")
+        print(f"  payload {total:,} B ({total / 2**30:.3f} GiB)")
+        if args.dry_run:
+            print("DRY RUN: nothing written (dir not created)")
+        return
+
+    spec = [spec_from(model, n) for n in names]
+    total, _ = build_model(args.out, model.src_version, base_kv, spec, align,
+                           dry=args.dry_run, report=args.report)
+    print(f"extract: {len(spec)}/{len(model.tensors)} tensors from {args.src} -> {args.out}")
+    print(f"  alignment {align}, {len(base_kv)} metadata entries, "
+          f"KV {len(b''.join(enc_kv_entry(*e) for e in base_kv)):,} B")
+    print(f"  total file size {total:,} B ({total / 2**30:.3f} GiB)")
+    if args.dry_run:
+        print("DRY RUN: nothing written")
+
+
+def cmd_merge(args):
+    a, b = Model(args.a), Model(args.b)
+    na, nb = a.name_set(), b.name_set()
+    only_a, only_b = sorted(na - nb), sorted(nb - na)
+    common = sorted(na & nb)
+    print(f"merge inputs: {args.a} {len(na)} tensors, {args.b} {len(nb)} tensors")
+    print(f"  shared names {len(common)}; only-in-A {len(only_a)}; only-in-B {len(only_b)}")
+    if only_a or only_b:
+        print(f"  UNPAIRED (kept from their own file, or skipped with --common-only):")
+        for n in only_a[:5]:
+            print(f"    only-A {n}  {dtype_name(a.tensors[n][1])}")
+        for n in only_b[:5]:
+            print(f"    only-B {n}  {dtype_name(b.tensors[n][1])}")
+
+    base, other = (a, b) if args.base == "a" else (b, a)
+    chosen = {}
+    reasons = {}
+    for n in common:
+        sa, sb = a.check_fit(n), b.check_fit(n)
+        if sa["dims"] != sb["dims"]:
+            raise SystemExit(f"{n}: dims differ ({sa['dims']} vs {sb['dims']}) — not the same tensor")
+        if args.prefer:
+            hit = None
+            for pat, side in args.prefer:
+                if fnmatch.fnmatch(n, pat):
+                    hit = side
+                    break
+                # The regex form is the second opinion, not the primary: a glob like `*.ssm_*` is
+                # not valid regex at all (`nothing to repeat`), and compiling it unguarded made
+                # every non-matching tensor raise instead of falling through to the size rule.
+                try:
+                    if re.search(pat, n):
+                        hit = side
+                        break
+                except re.error:
+                    pass
+            if hit == "a":
+                chosen[n], reasons[n] = a, "prefer"
+                continue
+            if hit == "b":
+                chosen[n], reasons[n] = b, "prefer"
+                continue
+        if args.choose == "a":
+            chosen[n], reasons[n] = a, "force-a"
+        elif args.choose == "b":
+            chosen[n], reasons[n] = b, "force-b"
+        else:
+            pick = a if sa["packed"] <= sb["packed"] else b
+            chosen[n], reasons[n] = pick, "smaller"
+    for n in only_a:
+        chosen[n] = a
+    if not args.common_only:
+        for n in only_b:
+            chosen[n] = b
+
+    order = [n for n in base.order if n in chosen] + [n for n in chosen if n not in set(base.order)]
+    spec = []
+    hist = {}
+    tot = 0
+    tot_a = tot_b = 0
+    for n in order:
+        m = chosen[n]
+        spec.append(spec_from(m, n))
+        hist[dtype_name(m.tensors[n][1])] = hist.get(dtype_name(m.tensors[n][1]), 0) + 1
+        tot += spec[-1]["packed"]
+        if m is a:
+            tot_a += spec[-1]["packed"]
+        else:
+            tot_b += spec[-1]["packed"]
+    n_from_a = sum(1 for n in order if chosen[n] is a)
+    print(f"  sourced from A {n_from_a} tensors ({tot_a:,} B), from B {len(order) - n_from_a} "
+          f"({tot_b:,} B)")
+    print(f"  dtype mix: " + ", ".join(f"{k} {v}" for k, v in sorted(hist.items(),
+                                                                      key=lambda kv_: -kv_[1])))
+
+    kv = list(base.kv)
+    kept_from_base = {n for n in order if chosen[n] is base}
+    if args.keep_tensor_lists:
+        print("  NOTE --keep-tensor-lists: per-tensor lists are left as the base file declared "
+              "them; tensors taken from the other file keep a property they do not have")
+        edits = []
+    else:
+        edits = filter_tensor_lists(kv, base, kept_from_base)
+    for key, n, kept, dropped in edits:
+        print(f"  REQUIRED metadata edit: {key} {n} -> {kept}; dropped {len(dropped)}: "
+              f"{', '.join(dropped[:4])}{' …' if len(dropped) > 4 else ''}")
+    for note in normalize_split_keys(kv, len(order)):
+        print(f"  REQUIRED metadata edit: {note}")
+    if args.align:
+        kv_set(kv, "general.alignment", KV_U32, args.align)
+    for kv_key in (args.set or []):
+        key, _, val = kv_key.partition("=")
+        vt, v = parse_scalar(val)
+        replaced = kv_set(kv, key, vt, v)
+        print(f"  metadata {'override' if replaced else 'added'}: {key} = {v!r} (type {vt})")
+    align = args.align or max(a.align, b.align)
+
+    total, _ = build_model(args.out, base.src_version, kv, spec, align, dry=args.dry_run,
+                           report=args.report)
+    print(f"merge: {len(order)} tensors -> {args.out}, metadata base {base.path} "
+          f"({len(kv)} KV entries, alignment {align})")
+    print(f"  packed tensors {tot:,} B; total file {total:,} B ({total / 2**30:.3f} GiB)")
+    if args.dry_run:
+        print("DRY RUN: nothing written")
+
+
+def cmd_list(args):
+    model = Model(args.src)
+    names = match([n for n in model.order if n in model.tensors], args.patterns,
+                  regex=args.regex, invert=args.invert)
+    if args.json:
+        print(json.dumps([dict(name=n, dtype=dtype_name(model.tensors[n][1]), dtype_id=model.tensors[n][1],
+                               dims=model.tensors[n][0], elems=model.tensors[n][5],
+                               packed=model.tensors[n][4],
+                               at=model.shards[model.tensors[n][3]]["data_start"] + model.tensors[n][2])
+                          for n in names], indent=2))
+        return
+    print(f"{args.src}  {len(model.tensors)} tensors in {len(model.shards)} shard(s), "
+          f"alignment {model.align}")
+    print(f"{'name':44} {'dtype':10} {'dims':20} {'elems':>12} {'packed':>14} {'@file':>14}")
+    for n in names:
+        s = model.source_of(n)
+        print(f"{n[:44]:44} {dtype_name(s['dtype']):10} "
+              f"{'x'.join(map(str, s['dims']))[:20]:20} {s['nelems']:>12} "
+              f"{s['packed']:>14} {s['data_start'] + s['offset']:>14}")
+    print(f"total packed {sum(model.tensors[n][4] for n in names):,} B")
+
+
+# ---------------------------------------------------------------- align command
+def align_target_valid(n):
+    if not is_pow2(n) or n < 32:
+        raise SystemExit(f"--to {n}: alignment must be a power of two of at least 32 "
+                         "(gguf-py's reader rejects non-powers of two outright, and llama.cpp's "
+                         "quant pads expect multiples of 32). 4096 is the page-aligned norm")
+    if n > 1 << 24:
+        raise SystemExit(f"--to {n}: above 16 MiB every tensor pads to at least that much — "
+                         "stick to 4096 unless you have a reason for the gap")
+
+
+def describe_alignment(model, check):
+    """Print the declared key and the physical layout side by side, then the verdict."""
+    lay = model.layout_facts()
+    print(f"  declared: general.alignment = "
+          + (str(lay["declared"]) if lay["key_present"] else "ABSENT (GGUF default is 32)"))
+    for row in lay["shards"]:
+        g = row["stored_gcd"] if row["n_tensors"] else 0
+        print(f"  layout:   {row['path']}: tensor-info ends {row['ti_end']:,} B, payload starts "
+              f"{row['data_start']:,} B, tensor-offset gcd {g}"
+              + ("" if row["n_tensors"] else " (no tensors in this shard)"))
+        if row["data_start"] % PAGE:
+            print(f"            payload start sits {row['data_start'] % PAGE} B inside a page — "
+                  "llama.cpp degrades or disables mmap here, and a 4K-grid deduper cannot see this file")
+    ok, why = model.matches_align(check)
+    print(f"  matches a GGUF written with general.alignment = {check}: "
+          + (f"YES" if ok else f"NO — {why}"))
+    return ok
+
+
+def can_relabel(model, target):
+    """The fast path: when the payload ALREADY satisfies `target` and only the declared value is
+    wrong, changing that value alone leaves the file valid — provided the header keeps its exact
+    byte length, i.e. one local file, the key present and integer-typed (adding or re-typing an
+    entry moves ti_end, which moves data_start, which moves every tensor)."""
+    lay = model.layout_facts()
+    if len(model.shards) != 1 or is_url(model.shards[0]["path"]):
+        return False
+    if not lay["key_present"] or lay["declared"] == target:
+        return False
+    entry = next((e for e in model.kv if e[0] == "general.alignment"), None)
+    if entry is None or entry[1] not in INT_TYPES or entry[1] == KV_BOOL:
+        return False
+    for row in lay["shards"]:
+        if row["n_tensors"] and row["stored_gcd"] % target:
+            return False
+        if align_up(row["ti_end"], target) != row["data_start"]:
+            return False
+    return True
+
+
+def skip_value(f, vtype):
+    """Advance past one KV value WITHOUT materializing it — relabel's walk needs positions only,
+    and read_value would build a 100k-entry tokenizer list into RAM just to throw it away."""
+    if vtype == KV_STR:
+        n = struct.unpack("<Q", f.read(8))[0]
+        f.seek(n, 1)
+        return
+    if vtype == KV_ARR:
+        et = struct.unpack("<I", f.read(4))[0]
+        count = struct.unpack("<Q", f.read(8))[0]
+        for _ in range(count):
+            skip_value(f, et)
+        return
+    if vtype not in FIXED:
+        raise SystemExit(f"unsupported GGUF KV value type {vtype}")
+    f.seek(FIXED[vtype], 1)
+
+
+def relabel_in_place(model, target):
+    """Rewrite ONLY the value bytes of general.alignment, in place: r+b (never truncates), at most
+    8 bytes at the entry's own position, then fsync. Refuses (leaving the file untouched) when the
+    entry is missing or not an integer value, or the walk cannot reach it."""
+    path = model.shards[0]["path"]
+    with open(path, "r+b") as f:
+        f.seek(16)
+        n_kv = struct.unpack("<Q", f.read(8))[0]
+        f.seek(24)
+        for _ in range(n_kv):
+            raw, _klen = _read_string(f)
+            vtype = struct.unpack("<I", f.read(4))[0]
+            if raw == b"general.alignment":
+                if vtype not in INT_TYPES or vtype == KV_BOOL:
+                    return False
+                f.write(struct.pack(CODE[vtype], target))
+                f.flush()
+                os.fsync(f.fileno())
+                return True
+            skip_value(f, vtype)
+    return False
+
+
+def cmd_align(args):
+    model = Model(args.src)
+    size_txt = f", {os.path.getsize(args.src):,} B" if not is_url(args.src) else ""
+    print(f"{args.src}: {len(model.tensors)} tensor(s) in {len(model.shards)} shard(s){size_txt}")
+    check = args.check if args.check is not None else PAGE
+    if not is_pow2(check) or check < 1:
+        raise SystemExit(f"--check {check}: must be a positive power of two")
+    matches = describe_alignment(model, check)
+    if not args.to:
+        if args.check is not None and not matches:
+            raise SystemExit(1)     # --check is a test, not a report: exit 1 says "no match"
+        return
+    target = args.to
+    align_target_valid(target)
+    ok_t, why_t = model.matches_align(target)
+    if ok_t:
+        print(f"  already matches general.alignment = {target}: nothing to change")
+        return
+    if args.out is None and can_relabel(model, target):
+        path = model.shards[0]["path"]
+        size = os.path.getsize(path)
+        if args.dry_run:
+            print(f"  DRY RUN: would relabel general.alignment {model.layout_facts()['declared']} -> "
+                  f"{target} in place; the payload is already {target}-aligned, so all "
+                  f"{size:,} B stay put and the file size does not change")
+            return
+        if relabel_in_place(model, target):
+            after = Model(path)
+            ok2, why2 = after.matches_align(target)
+            if not ok2:
+                raise SystemExit(f"after relabeling, {path} still does not match {target}: {why2}")
+            print(f"  relabeled in place: general.alignment -> {target}; tensor bytes untouched, "
+                  f"file size unchanged ({size:,} B)")
+            return
+        print("  relabel declined on the re-check (the entry is not what can_relabel promised); "
+              "doing a full relayout instead")
+    out = args.out or args.src
+    if is_url(out):
+        raise SystemExit(f"--to needs a local destination file; {out} is a URL. Pass --out FILE")
+    spec = [spec_from(model, n) for n in model.order if n in model.tensors]
+    if not spec:
+        raise SystemExit(f"{args.src}: no tensors to lay out — a metadata-only shard needs "
+                         "--set, not --to")
+    kv = list(model.kv)
+    # NO normalize_split_keys here: --to relays this same file's tensor set. A file that is shard
+    # N of M of a family keeps its split keys exactly — zeroing them (as a new single-file output
+    # must) would make llama.cpp and strata refuse the family: check_split wants split.count/no
+    # consistent across every shard, and the tensor membership is unchanged by a relayout.
+    replaced = kv_set(kv, "general.alignment", KV_U32, target)
+    print(f"  metadata {'override' if replaced else 'added'}: general.alignment = {target} (U32)")
+    old_total = sum(s["size"] for s in model.shards)
+    total, _ = build_model(out, model.src_version, kv, spec, target,
+                           dry=args.dry_run, report=args.report)
+    print(f"  {'would relayout' if args.dry_run else 'relaid'} {len(spec)} tensor(s) on a "
+          f"{target}-byte grid: {old_total:,} B -> {total:,} B "
+          f"({total - old_total:+,} B of padding and metadata)")
+    if args.dry_run:
+        print("DRY RUN: nothing written")
+
+
+# ---------------------------------------------------------------- dedup analysis
+def grid_savings(off, length, block):
+    """How much of [off, off+length) lives in FULL grid blocks of `block` bytes inside the region:
+    the extent a block-based deduper (duperemove hashes whole blocks) can hash and submit as ONE
+    unit. A tensor starting mid-block has that partial block shared with its NEIGHBOUR's bytes, so
+    only whole blocks can ever hash-compare — and only against a copy of the same tensor starting
+    at the same residue, which is the alignment question this whole command exists to ask."""
+    start = (off + block - 1) // block * block
+    if start >= off + length:
+        return 0
+    return ((off + length - start) // block) * block
+
+
+def cmd_dedup(args):
+    def say(*a):
+        if not args.json:                 # --json means the ONLY stdout is JSON, for scripts
+            print(*a)
+    block = args.block
+    if not is_pow2(block) or block < PAGE:
+        raise SystemExit(f"--block {block}: must be a power of two of at least 4096 — btrfs dedupe "
+                         "cannot address finer than the filesystem block, and duperemove's floor "
+                         "is 4096 (its default is 131072)")
+    for side in (args.a, args.b):
+        if is_url(side):
+            raise SystemExit(f"dedup compares payload bytes and {side} is a URL — use "
+                             f"{PROG} --same-tensors for a remote layout, or download first")
+        if os.path.isdir(side):
+            raise SystemExit(f"dedup takes one GGUF per side; {side} is a directory of shards")
+    if os.path.samefile(args.a, args.b):
+        raise SystemExit("the two sides are the same file: there is nothing to dedupe between "
+                         "a file and itself (that would be in-file dedup, a duperemove -s question)")
+    A, B = Model(args.a), Model(args.b)
+    say(f"dedup analysis: {args.a}  vs  {args.b}")
+    grid_clean = {}
+    for tag, m in (("A", A), ("B", B)):
+        lay = m.layout_facts()
+        gf = m.grid_facts()
+        grid_clean[tag] = gf["off_grid"] == 0 and gf["data_start_on_grid"]
+        decl = lay["declared"] if lay["key_present"] else "absent (GGUF default 32)"
+        bad = []
+        if not gf["data_start_on_grid"]:
+            bad.append(f"payload starts at {m.shards[0]['data_start']:,} B, inside a page")
+        if gf["off_grid"]:
+            bad.append(f"{gf['off_grid']}/{len(m.tensors)} tensor starts off the 4096 grid")
+        say(f"  {tag} {m.path}: {len(m.tensors)} tensors, general.alignment {decl}, "
+              + ("4096-grid clean (dedupe-friendly)" if not bad
+                 else "; ".join(bad) + " → dedupe-hostile"))
+
+    sa, sb = set(A.tensors), set(B.tensors)
+    shared = sorted(sa & sb)
+    only_a, only_b = sorted(sa - sb), sorted(sb - sa)
+    say(f"  tensors: {len(shared)} shared by name, {len(only_a)} only in A, {len(only_b)} only in B")
+
+    mismatches, same_content, differ, unverified = [], [], [], []
+    read_total = 0
+    for n in shared:
+        ta, tb = A.tensors[n], B.tensors[n]
+        if ta[0] != tb[0] or ta[1] != tb[1]:
+            mismatches.append((n, f"dims {'x'.join(map(str, ta[0]))} {dtype_name(ta[1])} vs "
+                                  f"{'x'.join(map(str, tb[0]))} {dtype_name(tb[1])}"))
+            continue
+        x, y = A.check_fit(n), B.check_fit(n)
+        if x["packed"] != y["packed"]:
+            mismatches.append((n, f"packed {x['packed']:,} B vs {y['packed']:,} B"))
+            continue
+        L = x["packed"]
+        aA, aB = x["data_start"] + x["offset"], y["data_start"] + y["offset"]
+        if args.quick:
+            unverified.append((n, L, aA, aB))
+            continue
+        read_total += L                       # the streaming compare reads exactly this much
+        ok, where, _ba, _bb = compare_tensor_bytes(x["path"], aA, y["path"], aB, L)
+        if ok:
+            same_content.append((n, L, aA, aB))
+        else:
+            differ.append((n, L, aA + where, aB + where))
+
+    def grid_at(t, grid):
+        _n, L, aA, aB = t
+        return grid_savings(aA, L, grid) if aA % grid == aB % grid else 0
+
+    checked = sum(t[1] for t in same_content)
+    assumed = sum(t[1] for t in unverified)
+    all_t = same_content + unverified
+    sav_4k = sum(grid_at(t, PAGE) for t in all_t)
+    sav_block = sum(grid_at(t, block) for t in all_t)
+    exact = sum(t[1] for t in all_t if t[2] == t[3])
+    after_relay = sum((t[1] // PAGE) * PAGE for t in all_t)
+
+    say(f"  bytes compared: {read_total:,} B streamed"
+          + (" (--quick: no payload was read; shared tensors counted as matching on name+dims+dtype)"
+             if args.quick else ""))
+    say(f"  byte-identical shared tensors: {len(same_content)} ({checked:,} B)"
+          + (f" · differ {len(differ)}" if not args.quick else f" · unverified {len(unverified)}"))
+    if differ:
+        for n, L, dA, dB in differ[:5]:
+            say(f"    differs: {n} ({L:,} B) first difference @A {dA:,} @B {dB:,}")
+        if len(differ) > 5:
+            say(f"    … and {len(differ) - 5} more")
+    if mismatches:
+        say(f"  same name, different dtype/dims/room — never dedupable ({len(mismatches)}):")
+        for n, why in mismatches[:5]:
+            say(f"    {n}: {why}")
+        if len(mismatches) > 5:
+            say(f"    … and {len(mismatches) - 5} more")
+    if only_a or only_b:
+        say(f"  one-sided tensors: {len(only_a) + len(only_b)} — unshared by definition")
+
+    say("  DEDUPEABLE NOW:")
+    say(f"    on the {block // 1024} KiB grid (duperemove's default block; ragged tails are "
+        f"hashed too, so this is a floor): {sav_block:,} B")
+    say(f"    on the 4 KiB grid (btrfs block size; duperemove -b 4k):      {sav_4k:,} B")
+    say(f"    of {exact:,} B the two copies sit at the IDENTICAL absolute offset — an "
+          "extent-level dedupe shares it whole")
+    if all_t:
+        mis = [m.path for tag, m in (("A", A), ("B", B)) if not grid_clean[tag]]
+        if mis:
+            gain = (f", whole-block floor {sav_4k:,} -> {after_relay:,} B"
+                    if after_relay > sav_4k else
+                    " (the per-tensor block floor is already spent; the real prize is "
+                    "extent-level dedupe)")
+            say(f"  RELAYOUT UNLOCKS MORE: relaying {', '.join(mis)} to 4096 puts the shared "
+                f"content on a common grid{gain}, and lets copies line up for exact-extent sharing")
+            say("    run: " + " && ".join(f"{PROG} align {p} --to 4096" for p in mis))
+            say(f"    then:  re-run this command, and duperemove -d -b 4k {args.a} {args.b} "
+                "(it dedupes everything you point it at, not just this pair)")
+        else:
+            say(f"  both files are on the 4096 grid already — run: duperemove -d -b 4k "
+                f"{args.a} {args.b}")
+
+    if args.report:
+        import csv
+        with open(args.report, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "dtype", "packed", "absA", "absB", "compared", "identical",
+                        "same_absolute", "sav_4096", f"sav_{block}"])
+            for n, L, aA, aB in same_content:
+                w.writerow([n, dtype_name(A.tensors[n][1]), L, aA, aB, "yes", "yes",
+                            aA == aB, grid_at((n, L, aA, aB), PAGE), grid_at((n, L, aA, aB), block)])
+            for n, L, aA, aB in unverified:
+                w.writerow([n, dtype_name(A.tensors[n][1]), L, aA, aB, "no", "assumed",
+                            aA == aB, grid_at((n, L, aA, aB), PAGE), grid_at((n, L, aA, aB), block)])
+            for n, L, dA, dB in differ:
+                w.writerow([n, dtype_name(A.tensors[n][1]), L, dA, dB, "yes", "no", "", "", ""])
+
+    if args.json:
+        print(json.dumps(dict(
+            a=dict(path=args.a, tensors=len(A.tensors), declared=A.layout_facts()["declared"],
+                   grid=A.grid_facts()),
+            b=dict(path=args.b, tensors=len(B.tensors), declared=B.layout_facts()["declared"],
+                   grid=B.grid_facts()),
+            shared=len(shared), only_a=len(only_a), only_b=len(only_b),
+            mismatches=[dict(name=n, why=w) for n, w in mismatches],
+            differing=[dict(name=n, packed=L, first_diff_a=dA, first_diff_b=dB)
+                       for n, L, dA, dB in differ],
+            identical=[dict(name=n, packed=L, absA=aA, absB=aB, same_abs=aA == aB,
+                            sav_4096=grid_at((n, L, aA, aB), PAGE),
+                            sav_block=grid_at((n, L, aA, aB), block))
+                       for n, L, aA, aB in same_content],
+            unverified=[dict(name=n, packed=L, absA=aA, absB=aB) for n, L, aA, aB in unverified],
+            verified=not args.quick,
+            dedupeable_now=dict(grid_4096=sav_4k, grid_block=sav_block, block=block,
+                                identical_abs=exact),
+            after_relayout_to_4096=after_relay,
+            layout_to_fix=[m.path for tag, m in (("A", A), ("B", B)) if not grid_clean[tag]],
+        ), indent=2))
+
+
+
+def reader_main(args):
     mode, args = args[0], args[1:]
-    if mode in ("-h", "--help"):
-        print(__doc__)
-    elif mode == "--compare":
+    if mode == "--compare":
         if len(args) != 2:
-            raise SystemExit("usage: gguf-sections --compare FILE_A FILE_B")
+            raise SystemExit(f"usage: {PROG} --compare FILE_A FILE_B")
         compare(args[0], args[1])
     elif mode == "--same-tensors":
         if len(args) < 2:
-            raise SystemExit("usage: gguf-sections --same-tensors FILE_A FILE_B [SUBSTR …]")
+            raise SystemExit(f"usage: {PROG} --same-tensors FILE_A FILE_B [SUBSTR …]")
         if any(is_url(x) for x in args[:2]):
             raise SystemExit("--same-tensors streams both payloads to compare them byte for byte, "
                              "and a URL has no local payload to stream. --compare A B answers the "
@@ -2050,11 +3296,11 @@ def main():
         shared_tensors(args[0], args[1], args[2:])
     elif mode == "--block-sizes":
         if not args:
-            raise SystemExit("usage: gguf-sections --block-sizes FILE|DIR|URL [SUBSTR …]")
+            raise SystemExit(f"usage: {PROG} --block-sizes FILE|DIR|URL [SUBSTR …]")
         block_sizes(parse(args[0]), args[1:])
     elif mode in ("--keys", "--tensors", "--groups"):
         if not args:
-            raise SystemExit(f"usage: gguf-sections {mode} FILE|DIR [SUBSTR …]")
+            raise SystemExit(f"usage: {PROG} {mode} FILE|DIR [SUBSTR …]")
         d = parse(args[0])
         if mode == "--keys":
             src = ", from this dir's JSON files + header __metadata__" if d.get("dir") else ""
@@ -2068,14 +3314,14 @@ def main():
             groups(d, args[1:])
     elif mode == "--json":
         if not args:
-            raise SystemExit("usage: gguf-sections --json FILE|DIR [--with-tensors]")
+            raise SystemExit(f"usage: {PROG} --json FILE|DIR [--with-tensors]")
         # args here is already the remainder after the mode, so test the WHOLE list: a flag
         # written before the path must not be silently dropped (that prints "omitted" and a
         # script believes the table is there)
         with_tensors = "--with-tensors" in args
         args = [a for a in args if a != "--with-tensors"]
         if len(args) != 1:
-            raise SystemExit("usage: gguf-sections --json FILE|DIR [--with-tensors]")
+            raise SystemExit(f"usage: {PROG} --json FILE|DIR [--with-tensors]")
         d = parse(args[0])
         out = {k: v for k, v in d.items() if k not in ("tensors", "tensor_info")}
         if d["n_tensors"] <= 1000 or with_tensors:
@@ -2089,7 +3335,7 @@ def main():
         print(json.dumps(out, indent=2, default=str))
     elif mode == "--sha":
         if not args:
-            raise SystemExit("usage: gguf-sections --sha FILE|DIR…")
+            raise SystemExit(f"usage: {PROG} --sha FILE|DIR…")
         for p in args:
             d = parse(p)
             if d.get("remote"):
@@ -2102,7 +3348,7 @@ def main():
                     print(f"{r['published_sha']}  WHOLE FILE {r['total']:,} B, published by the "
                           f"hub  {p}")
                     print(f"   (not a payload-region hash: this read fetched {r['fetched']:,} B of "
-                          f"{r['total']:,} B. gguf-sections --sha measures {d['data_region']:,} B "
+                          f"{r['total']:,} B. {PROG} --sha measures {d['data_region']:,} B "
                           f"of payload, which needs those bytes: download the file)")
                 else:
                     print(f"no digest for {p}: {r['published_how']}")
@@ -2117,6 +3363,112 @@ def main():
     else:
         for p in [mode] + args:
             report(parse(p))
+
+
+
+def writer_main(args):
+    ap = argparse.ArgumentParser(prog=PROG, description="the writer half of gguf-llamp: build, subset, splice, align and analyse GGUF weight files",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ex = sub.add_parser("extract", help="copy matching tensors into a new GGUF (or one per file)")
+    ex.add_argument("src")
+    ex.add_argument("out", help="GGUF path, or the directory when --each")
+    ex.add_argument("patterns", nargs="*")
+    ex.add_argument("--each", action="store_true", help="one file per tensor into OUT dir")
+    ex.add_argument("--raw", action="store_true", help="with --each: payload bytes as .bin")
+    ex.add_argument("--regex", action="store_true", help="patterns are regexes, not globs")
+    ex.add_argument("--invert", action="store_true", help="everything EXCEPT the patterns")
+    ex.add_argument("--align", type=int)
+    ex.add_argument("--report")
+    ex.add_argument("--dry-run", action="store_true")
+    ex.add_argument("--keep-tensor-lists", action="store_true",
+                    help="do not filter per-tensor metadata lists to what is kept")
+    ex.set_defaults(fn=cmd_extract)
+
+    mg = sub.add_parser("merge", aliases=["frankenstein"],
+                        help="per-tensor pick from two files into one")
+    mg.add_argument("a")
+    mg.add_argument("b")
+    mg.add_argument("out")
+    mg.add_argument("--choose", choices=("min", "a", "b"), default="min",
+                    help="which file supplies every tensor; min picks the smaller per tensor")
+    mg.add_argument("--prefer", action="append", metavar="GLOB=a|b",
+                    help="force tensors matching GLOB to a side; repeatable, first match wins")
+    mg.add_argument("--base", choices=("a", "b"), default="a",
+                    help="which file's KV metadata the output gets (default: A)")
+    mg.add_argument("--set", action="append", metavar="KEY=VALUE",
+                    help="add/override a KV key; int/float/bool inferred, else string")
+    mg.add_argument("--common-only", action="store_true", help="drop tensors only one file has")
+    mg.add_argument("--align", type=int)
+    mg.add_argument("--report")
+    mg.add_argument("--dry-run", action="store_true")
+    mg.add_argument("--keep-tensor-lists", action="store_true")
+    mg.set_defaults(fn=cmd_merge)
+
+    ls = sub.add_parser("list", help="tensor table (name, dtype, dims, packed, @file)")
+    ls.add_argument("src")
+    ls.add_argument("patterns", nargs="*")
+    ls.add_argument("--regex", action="store_true")
+    ls.add_argument("--invert", action="store_true")
+    ls.add_argument("--json", action="store_true")
+    ls.set_defaults(fn=cmd_list)
+
+    al = sub.add_parser("align",
+                        help="report declared vs real alignment; --to N corrects the file to match")
+    al.add_argument("src")
+    al.add_argument("--check", type=int, help="verdict target (default 4096; with --check only, "
+                                              "exit 1 when the file does not match)")
+    al.add_argument("--to", type=int, help="rewrite the file so it matches general.alignment = N "
+                                           "(power of two ≥ 32; relabels in place when possible)")
+    al.add_argument("--out", help="rewrite destination (default: in place)")
+    al.add_argument("--report")
+    al.add_argument("--dry-run", action="store_true")
+    al.set_defaults(fn=cmd_align)
+
+    dd = sub.add_parser("dedup", help="what a btrfs deduper could reclaim between two GGUFs, "
+                                      "and which alignment is hiding it")
+    dd.add_argument("a")
+    dd.add_argument("b")
+    dd.add_argument("--quick", action="store_true",
+                    help="layout arithmetic only; do not stream-compare payload bytes")
+    dd.add_argument("--block", type=int, default=1 << 17,
+                    help="dedupe grid to estimate against (default 131072 = duperemove's "
+                         "default block; 4096 = the btrfs-block grid)")
+    dd.add_argument("--json", action="store_true")
+    dd.add_argument("--report")
+    dd.set_defaults(fn=cmd_dedup)
+
+    args = ap.parse_args(args)
+    if args.cmd == "merge":
+        args.prefer = [tuple(p.split("=", 1)) for p in (args.prefer or [])]
+        for p in args.prefer:
+            if len(p) != 2 or p[1] not in ("a", "b"):
+                raise SystemExit("--prefer wants GLOB=a or GLOB=b, got " + "=".join(p))
+    args.fn(args)
+
+
+USAGE = (f"usage: {PROG} FILE|DIR|URL… | --compare A B | --same-tensors A B [SUBSTR…] | "
+         "--keys FILE|DIR|URL [SUBSTR…] | --tensors FILE|DIR|URL [SUBSTR…] | "
+         "--groups FILE|DIR|URL [SUBSTR…] | --block-sizes FILE|DIR|URL [SUBSTR…] | "
+         "--sha FILE|DIR… (a URL gives the hub's whole-file digest, not a payload hash) | "
+         "--json FILE|DIR|URL [--with-tensors]\n"
+         f"       {PROG} extract SRC OUT [PATTERN…] | merge A B OUT | list SRC [PATTERN…] | "
+         f"align SRC [--check N] [--to N] | dedup A B — full help: {PROG} --help")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        raise SystemExit(USAGE)
+    first = args[0]
+    if first in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    if first in WRITER_VERBS:
+        writer_main(args)
+        return
+    reader_main(args)
 
 
 if __name__ == "__main__":

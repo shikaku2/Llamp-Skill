@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gguf-sections' remote mode, asserted without a network.
+"""gguf-llamp' remote mode, asserted without a network.
 
 A URL is accepted wherever a FILE is, and the tool reads only what a GGUF's layout needs: the magic,
 the KV section and the tensor-info records are one contiguous prefix, so the account closes before
@@ -31,8 +31,8 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 LANE = Path(__file__).resolve().parent.parent
-BIN = LANE / "bin" / "gguf-sections"
-PROBE = LANE / "selftests" / "gguf-sections.py"
+BIN = LANE / "bin" / "gguf-llamp"
+PROBE = LANE / "selftests" / "gguf-llamp.py"
 
 EXAMPLE = "https://example.invalid/f"
 
@@ -45,7 +45,7 @@ def load(path: str, name: str):
     return mod
 
 
-gg = load(BIN, "gguf_sections_under_test")
+gg = load(BIN, "gguf_llamp_under_test")
 probe = load(PROBE, "gguf_probe_for_fixtures")
 
 # The keys a parse() answer carries. `accounted` is deliberately absent: main() computes it from the

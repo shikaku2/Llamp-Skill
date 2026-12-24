@@ -141,7 +141,7 @@ public skeleton, that is the CONFLICT it is protecting: never run `--force` ther
 is replaced by the skeleton link it was guarding.
 
 `--link-bins` additionally puts a PATH symlink (in `--path-dir`, default `~/.local/bin`) behind every
-IN-LANE bin, named after the file — `gguf-sections`, `ksmprofit.py` — so the commands are invocable
+IN-LANE bin, named after the file — `gguf-llamp`, `ksmprofit.py` — so the commands are invocable
 on a machine that has never seen this repo, still without the lane holding a second copy of them.
 What `install` does is symlinks plus one appended blurb: it copies nothing, rewrites no config file,
 and prints what it refuses. That blurb is the lane's generic wording — **your machine's own facts go
@@ -224,8 +224,8 @@ Per session it prints the billed token columns, two sums, and the reuse evidence
   $0.0385 + $0.0054 (extend) and $0.0215 + $0.0454 (the control); summed before rounding those pairs are
   $0.0120, $0.0340, $0.0438 and $0.0669, the four totals in that table.
 - **`bins run`** — indexed bins the session *executed*, matched at the executable slot of each simple
-  command (`bin/gguf-sections …`, `python3 bin/x.py`, `~/.local/bin/x`, and the command inside
-  `bash -c '…'`). Naming a bin in an argument (`grep -n gguf-sections README.md`) or reading its source
+  command (`bin/gguf-llamp …`, `python3 bin/x.py`, `~/.local/bin/x`, and the command inside
+  `bash -c '…'`). Naming a bin in an argument (`grep -n gguf-llamp README.md`) or reading its source
   is reported separately, never as reuse: that precision is the difference between a measured saving and
   a fabricated one. **`scripts derived`** counts the `.py`/`.sh` files the session wrote for itself;
   **`scripts read`** counts the ones it opened and ran without writing — the pair is the whole
@@ -277,7 +277,7 @@ See [`llamp.md`](llamp.md) — the fields are `what`, `when`, `bin`, `env`, `sel
    `--compare`; it never forked into four llamps.
 2. **Never copy a program that has a canonical home** — index the path where it lives, unless the
    lane IS going to be its home: then keep the source at `bin/<name>` and index it RELATIVE
-   (`bin: bin/gguf-sections`), which is versioned and clone-portable. Copying is the only wrong move,
+   (`bin: bin/gguf-llamp`), which is versioned and clone-portable. Copying is the only wrong move,
    and then two files own the same bug fix.
 3. **Every entry should have a `selftest`:** a script that runs the bin on a real sample and fails
    loudly. Path drift, a renumbered dtype enum, a broken build — the probe is what turns "this llamp
@@ -288,13 +288,16 @@ See [`llamp.md`](llamp.md) — the fields are `what`, `when`, `bin`, `env`, `sel
 Tiers: `attested` → `measured` (probe passes today) → `closed-form` (the rule is stated, inputs
 and units pinned).
 
-## The exemplar: `gguf-sections`
+## The exemplar: `gguf-llamp`
 
-A byte accountant for weight files — GGUF **and** HuggingFace safetensors, one file or a sharded
-checkpoint dir — that answers the questions that cost the most re-derivation: how many bytes
+One program for weight files: a byte accountant (GGUF **and** HuggingFace safetensors, one file
+or a sharded checkpoint dir) plus the extract/merge/align/dedup writer that shares that
+accountant's parser. It answers the questions that cost the most re-derivation: how many bytes
 are header vs KV metadata vs tensor-info vs padding vs payload; which section grew between two
 exports of "the same" weights; is the tensor payload actually identical; is a big download whole
-(its header ends a tensor past the end of the file, or leaves bytes unused between tensors).
+(its header ends a tensor past the end of the file, or leaves bytes unused between tensors); and
+how to cut the tensors you asked for out of a 60 GB file, locally or over a URL, without
+transferring the rest.
 Its whole lesson is in one line of the index:
 
 > total file size is **not** a correctness signal — it moves with model-card strings. The anchor is
@@ -315,7 +318,7 @@ up here instead of in someone's wrong conclusion.
 
 | form | meaning | examples |
 |---|---|---|
-| `bin: bin/ksmprofit.py` — RELATIVE to the index | the lane owns the source: versioned in this repo, and a clone resolves it inside its own checkout. The command on the box is a **symlink** into the lane, so there is still exactly one copy of the file | `gguf-sections` (`~/.local/bin/gguf-sections` → `bin/gguf-sections`), `ksm-profit` (`~/ksmprofit.py` → `bin/ksmprofit.py`) |
+| `bin: bin/ksmprofit.py` — RELATIVE to the index | the lane owns the source: versioned in this repo, and a clone resolves it inside its own checkout. The command on the box is a **symlink** into the lane, so there is still exactly one copy of the file | `gguf-llamp` (`~/.local/bin/gguf-llamp` → `bin/gguf-llamp`, with `gguf-sections` and `gguf-writer` as second names on the same file), `ksm-profit` (`~/ksmprofit.py` → `bin/ksmprofit.py`) |
 | `bin: /abs/path` (or `~/…`) with `bin-external: true` | the program has a home the lane does not own; the index records that path, and the original owns its bug fixes | `unittest-parallel` (`bin: ~/.local/bin/unittest-parallel`) — pipx owns the command *and* its venv, so the lane indexes where it lives and vendors nothing |
 
 `llamp-index selftest` proves the first form survives a clone: copy this repo to a fresh directory
@@ -423,7 +426,7 @@ real. What the suite covers:
 | `test_tui_popup.py` | the review popup tested AS a surface: esbuild bundles the real `opencode/llamp-review/tui.tsx`, a driver runs `/llamp` against a fixture HOME, and the rendered dialog tree, the toasts, the row ordering and the empty-queue state come back as JSON |
 | `test_gguf_probe_sample.py` | the GGUF probe's sample ladder: a weight-sized file wins over a smaller non-weight GGUF, both window edges are asserted (at-or-above the floor, and a 10 GiB checkpoint loses to the pinned test model), a verified cached model is used without any socket step, a cached copy that does not hash is rejected and re-fetched, a fetched payload that does not hash leaves nothing behind, `LLAMP_GGUF_FETCH=0` forbids the download but not a verified cache, a pinned sample outranks the search, an unreadable pin is a miss rather than a crash, and an empty root exits 2 (NO SAMPLE) instead of 0 |
 | `test_gguf_remote.py` | the bin's URL mode, served from fixture bytes by injected `head`/`rng`: a remote GGUF account equals the local one number-for-number while fetching 65 KiB of a 4 MB file; one request for a file inside the window and contiguous, gapless ranges when the prefix grows past it; the transfer cap clamps the window instead of being overshot; a published digest is trusted only in 64-hex form and a 40-hex git blob hash is refused; the three shapes of a broken file print the three different messages; `--same-tensors` refuses a URL and says which command answers remotely |
-| `test_llamp_cost.py` | the token meter: a v2 fixture DB (or a real one via `--db`) yields per-session prompt-side and billed totals, `bins_invoked` matched only at a shell command's executable slot (`grep -n gguf-sections README.md` is not reuse), `bins_touched` split read vs written, `scripts_derived` written vs `scripts_read` opened-only, the used/unused rollup with both script columns, and the three refusals (no session matched, no token accounting, a legacy store pointed at `opencode-sleep-bridge --tokens`) |
+| `test_llamp_cost.py` | the token meter: a v2 fixture DB (or a real one via `--db`) yields per-session prompt-side and billed totals, `bins_invoked` matched only at a shell command's executable slot (`grep -n gguf-llamp README.md` is not reuse), `bins_touched` split read vs written, `scripts_derived` written vs `scripts_read` opened-only, the used/unused rollup with both script columns, and the three refusals (no session matched, no token accounting, a legacy store pointed at `opencode-sleep-bridge --tokens`) |
 | `test_gguf_blocks.py` | `--block-sizes`, each source of a number kept in its own lane: the C reader against a fixture `ggml.c` + `ggml-common.h` pair (defines resolving through each other, C floor division, an unknown `sizeof` or `#define` yielding None rather than 0, a block struct with no `static_assert` staying out of the table rather than half-resolved); the measurement (`span_bounds`, the block sizes a given element count allows, padding counted per tensor); the honesty rules (no source on the box lists candidate geometries and invents no elements per block, and a tensor the geometry cannot explain is named while the account says it does NOT close); and `--same-tensors` naming a difference at the absolute `@file` byte of each file, differing between two fixtures whose headers differ |
  | `test_bench_synth.py` | the battery's fixture writer, with no OpenCode and no model: regions close on the real file size and tensors run contiguous to EOF; packed sizes follow llama.cpp's block math (Q4_0 32 elements per 18 B, Q8_0 per 34); the tensors the generated facts call identical ARE byte-identical read back, and the planted one-byte difference lands inside exactly one tensor; two builds in two processes with different `PYTHONHASHSEED` write byte-identical files (the randomized-`hash(name)` seed this writer had, which made "identical" meaningless); and every fact needle is a figure the writer actually reported |
 

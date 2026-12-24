@@ -259,7 +259,7 @@ class SpecShapes(unittest.TestCase):
 
         spec = json.loads((LANE / "bench" / "specs" / "synth.json").read_text(encoding="utf-8"))
         dropped = spec["lanes"]["create"].get("drop_files") or []
-        self.assertIn("bin/gguf-sections", dropped,
+        self.assertIn("bin/gguf-llamp", dropped,
                       "synth.json's create lane must remove the accountant the reuse lane runs")
 
 

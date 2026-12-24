@@ -40,7 +40,7 @@ class TestReviewPopup(unittest.TestCase):
             home = Path(tmp) / "home"
             lamp = home / ".agents" / "llamp"
             (lamp / "bin").mkdir(parents=True)
-            for name in ("llamp-index", "gguf-sections", "ksmprofit.py"):
+            for name in ("llamp-index", "gguf-llamp", "ksmprofit.py"):
                 src = DEFAULT_CLI if name == "llamp-index" else LANE / "bin" / name
                 (lamp / "bin" / name).symlink_to(src)
             # a real COPY, not a symlink: the right-click retire edits the index, and it must never
@@ -67,7 +67,7 @@ class TestReviewPopup(unittest.TestCase):
                 f"- bin: bin/{fbin.name}\n- tier: attested\n"
                 "- updated: 2026-12-01T00:00:00\n", encoding="utf-8")
             (lamp / "selftests").mkdir()
-            for name in ("gguf-sections.py", "ksm-profit.py"):
+            for name in ("gguf-llamp.py", "ksm-profit.py"):
                 (lamp / "selftests" / name).symlink_to(LANE / "selftests" / name)
             (lamp / "selftests" / "llamp-index.py").write_text(
                 "# fixture stub: the real probe IS this suite\n"
@@ -82,7 +82,7 @@ class TestReviewPopup(unittest.TestCase):
             # exactly what makes these two declines read as "registered later"
             (home / ".local" / "bin").mkdir(parents=True)
             (home / ".local" / "bin" / "ksmprofit.py").symlink_to(lamp / "bin" / "ksmprofit.py")
-            (home / ".local" / "bin" / "gguf-sections").symlink_to(lamp / "bin" / "gguf-sections")
+            (home / ".local" / "bin" / "gguf-llamp").symlink_to(lamp / "bin" / "gguf-llamp")
 
             still = lamp / "still_there.py"
             still.write_text("# declined, still on disk\nimport sys\n", encoding="utf-8")
@@ -92,7 +92,7 @@ class TestReviewPopup(unittest.TestCase):
                 "declined": [
                     {"path": str(home / ".local/bin/ksmprofit.py"),
                      "when": "2026-11-29T10:00:00"},
-                    {"path": str(home / ".local/bin/gguf-sections"),
+                    {"path": str(home / ".local/bin/gguf-llamp"),
                      "when": "2026-11-28T09:00:00"},
                     {"path": str(lamp / "gone_before.py"), "when": "2026-11-27T08:00:00"},
                     {"path": str(still), "when": "2026-11-26T07:00:00"},
@@ -151,12 +151,12 @@ class TestReviewPopup(unittest.TestCase):
         #    of the entry that owns it; a click on a settled decline reports and names the
         #    deliberate re-register. Neither one un-denies.
         joined = " | ".join(after)
-        # the driver clicks the OLDEST installed-since decline first (gguf-sections, denied
+        # the driver clicks the OLDEST installed-since decline first (gguf-llamp, denied
         # 2026-11-28), so the probe it fires is that entry's, and the verdict toast names it.
-        self.assertIn("registered as gguf-sections", joined)
+        self.assertIn("registered as gguf-llamp", joined)
         self.assertIn("stays declined forever", joined)
         self.assertIn("llamp-index add", joined)
-        self.assertTrue(any(t.startswith("gguf-sections:") for t in after),
+        self.assertTrue(any(t.startswith("gguf-llamp:") for t in after),
                         f"no probe verdict toast after the click: {after}")
 
         # 5. right-click on an INSTALLED entry row RETIRES it (index-only + tombstone). This is

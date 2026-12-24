@@ -106,8 +106,8 @@ class TestPaths(unittest.TestCase):
         self.assertNotIn("~", str(li.abs_path("~/tools/x", "")))
 
     def test_a_clone_gets_its_own_copy(self):
-        home = li.abs_path("bin/gguf-sections", "/elsewhere/llamp.md")
-        self.assertEqual(str(home), "/elsewhere/bin/gguf-sections")
+        home = li.abs_path("bin/gguf-llamp", "/elsewhere/llamp.md")
+        self.assertEqual(str(home), "/elsewhere/bin/gguf-llamp")
 
 
 class TestNamesAndTimes(unittest.TestCase):
@@ -138,18 +138,18 @@ class TestScoring(unittest.TestCase):
         self.assertNotIn("i", t)
 
     def test_name_over_when_over_what(self):
-        e = {"name": "gguf-sections", "when": "count GGUF payload bytes", "what": "GGUF bytes"}
+        e = {"name": "gguf-llamp", "when": "count GGUF payload bytes", "what": "GGUF bytes"}
         q = {"gguf", "payload", "bytes"}
         s_name = 3.0 * len(q & set(li.toks(e["name"])))
         self.assertGreaterEqual(li.score(e, q), s_name)
         self.assertGreater(li.score(e, q), li.score({"name": "other", "when": e["when"],
                                                      "what": e["what"]}, q))
 
-    def test_a_task_sentence_finds_gguf_sections_on_the_live_index(self):
+    def test_a_task_sentence_finds_gguf_llamp_on_the_live_index(self):
         r = run_cli("--index", str(Path(DEFAULT_CLI).parent.parent / "llamp.md"),
                     "check", "how many bytes are in this GGUF file's tensor payload")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("gguf-sections", r.stdout)
+        self.assertIn("gguf-llamp", r.stdout)
 
 
 class TestDocLines(unittest.TestCase):
@@ -341,7 +341,7 @@ class TestProbeRunsAbsolute(unittest.TestCase):
     """An index-relative `selftest:` must be RUN by ABSOLUTE path. The popup invokes the CLI from
     the session's cwd, not the lane dir; a relative probe path there cannot be opened by python3,
     it exits 2, and the runner maps that to NO SAMPLE — so clicking "probe all" silently changes
-    nothing (measured: gguf-sections and ksm-profit read NO SAMPLE from a foreign cwd until the
+    nothing (measured: gguf-llamp and ksm-profit read NO SAMPLE from a foreign cwd until the
     probe subprocess got the absolute path)."""
 
     def setUp(self):
@@ -455,7 +455,7 @@ class TestInstallMirrorsBins(unittest.TestCase):
             # the bookkeeping CLI AND the actual llamp programs are all present in the lane bin dir
             names = {p.name for p in (lane / "bin").iterdir()}
             self.assertIn("llamp-index", names)
-            self.assertIn("gguf-sections", names)
+            self.assertIn("gguf-llamp", names)
             self.assertIn("## llamp:", ag.read_text(encoding="utf-8"))
 
 

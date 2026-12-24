@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The block-geometry half of gguf-sections, asserted.
+"""The block-geometry half of gguf-llamp, asserted.
 
 `--block-sizes` gets its numbers from three places and the tests keep each in its own lane:
 
@@ -29,7 +29,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 LANE = Path(__file__).resolve().parent.parent
-BIN = LANE / "bin" / "gguf-sections"
+BIN = LANE / "bin" / "gguf-llamp"
 
 # A ggml-common.h small enough to read in a test and shaped like the real one: a #define whose
 # body names another #define (the real file really writes IQ3S_N_SCALE = QK_K/64), and asserts

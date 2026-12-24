@@ -1,13 +1,13 @@
 {
   "name": "synthetic weight-file accounting (no model files needed)",
-  "comment": "The self-contained battery: battery.py prep synthesizes the three fixtures, so the ground truth is known by construction and facts.json is generated. Three treatments, because a generic lane has no known 'feature missing' commit; add \"extend\": {\"commit\": \"<sha>\"} if yours does. A create treatment must remove the BINARY too, not only the index entry: HEAD ships bin/gguf-sections, and a lane copy that still has it on PATH is a reuse run wearing a create label.",
+  "comment": "The self-contained battery: battery.py prep synthesizes the three fixtures, so the ground truth is known by construction and facts.json is generated. Three treatments, because a generic lane has no known 'feature missing' commit; add \"extend\": {\"commit\": \"<sha>\"} if yours does. A create treatment must remove the BINARY too, not only the index entry: HEAD ships bin/gguf-llamp, and a lane copy that still has it on PATH is a reuse run wearing a create label.",
   "lanes": {
     "baseline": null,
     "create": {
       "commit": "HEAD",
-      "strip": "gguf-sections",
+      "strip": "gguf-llamp",
       "strip_files": ["llamp.md", "SKILL.md"],
-      "drop_files": ["bin/gguf-sections", "selftests/gguf-sections.py"]
+      "drop_files": ["bin/gguf-llamp", "selftests/gguf-llamp.py"]
     },
     "reuse": { "commit": "HEAD" }
   },

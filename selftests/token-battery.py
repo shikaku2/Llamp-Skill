@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Probe for bench/battery.py: the fixtures it synthesizes are real GGUFs, and the lane's own byte
-accountant agrees with the writer about every byte of them.
+"""Probe for bench/battery.py: the fixtures it synthesizes are real GGUFs, and the lane's own
+tool agrees with the writer about every byte of them.
 
-Why this probe exists: the battery's ground truth comes from its fixture writer, so a writer that
-produced a malformed file would quietly produce a battery whose "correct answers" are wrong — and
-whose reuse/baseline grading would then reward the wrong thing. This closes that loop with a second
-opinion: `bin/gguf-sections` must account the same regions, list the same tensors, and locate the
-deliberate corruption at the byte the writer says it is.
+A battery whose fixtures are malformed grades the wrong thing: the reuse/baseline runs would be
+scored against answers the fixture cannot support. So this probe runs the merged bin's reader
+accountant over each synthesized fixture — the byte account must close, the tensor account must
+match what the writer wrote — and then re-runs it against a deliberate corruption at the byte the
+writer says it is, to prove the accountant actually sees the break.
 
-Env: GGUF_SECTIONS=<path> overrides the tool, as in the gguf-sections probe.
+Env: GGUF_SECTIONS=<path> overrides the tool, as in selftests/gguf-llamp.py.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ LANE = HERE.parent
 sys.path.insert(0, str(LANE / "bench"))
 import battery  # noqa: E402
 
-TOOL = os.environ.get("GGUF_SECTIONS") or str(LANE / "bin" / "gguf-sections")
+TOOL = os.environ.get("GGUF_SECTIONS") or str(LANE / "bin" / "gguf-llamp")
 SPEC = json.loads((LANE / "bench" / "specs" / "synth.json").read_text(encoding="utf-8"))
 fails: list[str] = []
 
@@ -65,9 +65,9 @@ def main() -> int:
                                      ("data_start", acct["data_start"], "data start"),
                                      ("data_region", acct["data_b"], "data region")):
                 if j.get(key) != want:
-                    fails.append(f"{tag}: gguf-sections {label} {j.get(key)} != writer's {want}")
+                    fails.append(f"{tag}: gguf-llamp {label} {j.get(key)} != writer's {want}")
             if j.get("accounted") != j.get("size"):
-                fails.append(f"{tag}: gguf-sections accounted {j.get('accounted')} != size "
+                fails.append(f"{tag}: gguf-llamp accounted {j.get('accounted')} != size "
                              f"{j.get('size')}: the synthetic file does not close")
             if j.get("format") != "gguf":
                 fails.append(f"{tag}: format {j.get('format')!r}, not gguf")
@@ -122,7 +122,7 @@ def main() -> int:
               f"payload {a['data_b']:,} B), {names['c']} {c['size']:,} B, "
               f"{names['b']} mutated at absolute {mut['absolute_offset']:,} "
               f"(0x{mut['byte_before']:02x} -> 0x{mut['byte_after']:02x})")
-        print(f"gguf-sections closes both files and finds the diff in {mut['tensor']} at "
+        print(f"gguf-llamp closes both files and finds the diff in {mut['tensor']} at "
               f"tensor-relative {rel:,}; {f['identical']} shared tensors identical, {f['differ']} not")
         print(f"facts generated: {len(facts['primary'])} primary checks, {len(facts['followup'])} "
               f"follow-up, {len(facts['line_checks'])} line check")

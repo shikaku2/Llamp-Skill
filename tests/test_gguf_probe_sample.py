@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The GGUF probe's sample ladder, asserted.
 
-`selftests/gguf-sections.py` measures its live claims against a real file it has to PICK, and the
+`selftests/gguf-llamp.py` measures its live claims against a real file it has to PICK, and the
 ladder it now walks is:  an in-window local .gguf  ->  the pinned ggml-org test model ALREADY cached
 and re-hashed (no socket)  ->  that model fetched  ->  only when the cache was empty and the fetch
 failed, the best local file whatever its size, flagged  ->  NO SAMPLE, exit 2.
@@ -30,7 +30,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 LANE = Path(__file__).resolve().parent.parent
-PROBE = LANE / "selftests" / "gguf-sections.py"
+PROBE = LANE / "selftests" / "gguf-llamp.py"
 
 
 def load_probe():

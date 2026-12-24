@@ -32,12 +32,12 @@ Read it before writing a script that might do the same job.
 One `### name` section, one field per line. Keep the field names exactly:
 
 ```markdown
-### gguf-sections
-- what: byte accountant for weight files, GGUF and safetensors — section account, KV/config metadata, tensor dims+dtype+offsets+absolute `@file` byte, payload sha256, per-tensor comparison across two files (`--same-tensors`), quant block geometry (`--block-sizes`); a URL works wherever a FILE does (read by byte ranges, never downloaded)
-- when: any GGUF or safetensors/HF checkpoint size or completeness question; before hand-writing ANY weight-file header parser
-- bin: bin/gguf-sections
-- env: none (stdlib only)
-- selftest: selftests/gguf-sections.py
+### gguf-llamp
+- what: read and WRITE weight files in one program — byte accountant (GGUF and safetensors: section account, KV/config metadata, tensor dims+dtype+offsets+absolute `@file` byte, payload sha256, per-tensor comparison across two files `--same-tensors`, quant block geometry `--block-sizes`), plus the writer verbs `extract`/`merge`/`frankenstein`/`list`/`align`/`dedup`; a URL works wherever a FILE does (read by byte ranges, never downloaded)
+- when: any GGUF or safetensors/HF checkpoint size, completeness, splicing, quant-merge, alignment or duplicate-tensor question; before hand-writing ANY weight-file header parser
+- bin: bin/gguf-llamp
+- env: bin: stdlib only; selftest: its writer probes need gguf-py as an independent fixture-writer/reader — auto-discovers an interpreter that has it and re-execs, exits 2 (NO SAMPLE, not drift) if none exists
+- selftest: selftests/gguf-llamp.py
 - tier: measured
 - notes: total file size is NOT a correctness signal; the anchor is (n_tensors, payload region)
 - updated: 2026-12-02T00:00:00
@@ -52,8 +52,8 @@ One `### name` section, one field per line. Keep the field names exactly:
    path where it lives (`bin: /abs/path`, `bin-external: true`) — the original owns the bug fixes, and
    a copy forks them. If you want the program versioned instead, MOVE its home INTO the lane: keep it
    at `bin/<name>`, index it RELATIVE (`bin: bin/<name>`), and leave a symlink at the old path so the
-   command keeps working and there is still one copy of the file. Both forms are live: `gguf-sections`
-   and `ksmprofit.py` are tracked in the lane (`~/.local/bin/gguf-sections` and `~/ksmprofit.py` are
+   command keeps working and there is still one copy of the file. Both forms are live: `gguf-llamp`
+   and `ksmprofit.py` are tracked in the lane (`~/.local/bin/gguf-llamp` and `~/ksmprofit.py` are
    symlinks into it), while `unittest-parallel` points at pipx's install (`~/.local/bin/unittest-parallel`,
    its venv under `~/.local/share/pipx/venvs/`), which owns its fixes: the lane indexes the command and
    vendors nothing.
@@ -65,7 +65,7 @@ One `### name` section, one field per line. Keep the field names exactly:
    go get the sample (`LLAMP_GGUF_SAMPLE=<path>`, `LLAMP_GGUF_ROOTS=…`) instead of demoting a working tool.
    A probe that SEARCHES for its sample owns one more failure mode: the file it picks can change
    underneath it, and then a claim about the sample fails while the bin is fine. Name the size rule, give it a
-   WINDOW rather than only a floor, and print what was measured — `selftests/gguf-sections.py` wants a .gguf
+   WINDOW rather than only a floor, and print what was measured — `selftests/gguf-llamp.py` wants a .gguf
    between 10 MiB and 10 GiB (big enough to be weights, small enough to `--compare`: a 328 KB control vector
    became the smallest file in its root and it was the CLAIM that failed; a 90 GB checkpoint is the mirror
    failure), and when nothing local fits it falls to a pinned test model instead of to whatever is there.
@@ -148,7 +148,7 @@ failing probe is the real safety net.
 separate lists, `scripts_derived` (a `write`, `edit` or a shell redirect created it) and `scripts_read`
 (it opened an existing script and ran it): the whole reuse-versus-re-derive question turns on that
 split, and `--json` prints full paths for each. Attribution
-  is strict on purpose — only the executable slot of a shell command counts, so `grep -n gguf-sections
+  is strict on purpose — only the executable slot of a shell command counts, so `grep -n gguf-llamp
   README.md` is not reuse and reading a bin's source is not running it; over-counting there is how a
   fake saving gets produced. The rollup groups the sessions by bin use and prints, per group, the mean
   prompt-side tokens beside the mean scripts derived and scripts read, then the gap between the groups,
@@ -206,7 +206,7 @@ judgements are human/LLM, made at the `approve` prompt — the CLI never makes t
    a pinned model pack); when it MUTATES or EXPORTS on any argument (measured: `export_adapter_gguf.sh
    --help` ran a full 26B LoRA->GGUF conversion, because none of these tools treat `--help` as a stop
    flag); or when there is no second likely caller. A `~/…` tilde default is fine — an absolute
-   machine path in the *run* path is not. `gguf-sections`/`ksm-profit`/`unittest-parallel` pass this gate
+   machine path in the *run* path is not. `gguf-llamp`/`ksm-profit`/`unittest-parallel` pass this gate
    (tilde or relative homes, no export on `--help`, each with a second likely caller); the export runner
    did not, and was retired.
 2. **Probe it to `measured`** — only for entries that pass the gate. Declare `- selftest: selftests/<name>.py`.

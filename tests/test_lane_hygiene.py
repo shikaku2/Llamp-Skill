@@ -158,7 +158,7 @@ class TestCheckRouting(unittest.TestCase):
         return r.stdout
 
     def test_gguf_task_finds_gguf_sections(self):
-        self.assertIn("gguf-sections", self.matched("count the bytes of this GGUF file's tensor payload"))
+        self.assertIn("gguf-llamp", self.matched("count the bytes of this GGUF file's tensor payload"))
 
     def test_rss_task_finds_ksm_profit(self):
         self.assertIn("ksm-profit", self.matched(
