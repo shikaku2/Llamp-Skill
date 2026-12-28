@@ -18,6 +18,13 @@ no network, no samples, no machine paths:
 5.  Guards refuse, they do not corrupt: a truncated patch exits 1 and says so;
     `apply` onto the source without --in-place exits 1 and says --in-place;
     `make` refuses files of unequal size; a garbage marker exits 1.
+6.  --clone: patching happens on a copy-on-write clone renamed into place at the end, so the
+    live file is never written; a truncated patch with --clone exits 1 leaving the source
+    byte-identical and no staging file behind; --clone --in-place is refused as a contradiction.
+    (On tmpfs the clone is a plain copy — what is proven here is the never-touch-the-live-file
+    flow and byte-identical results, not extent sharing; that is pinned in the entry notes by
+    the 2026-12-27 btrfs measurement: a 37 GB clone in 1.1 s and a write to the clone leaving
+    the source byte-intact.)
 
 Exit contract: 0 verified · 1 FAILED (do not trust the bin until fixed) ·
 2 COULD NOT MEASURE HERE (bin missing or not runnable — a fact about the machine).
@@ -118,13 +125,37 @@ def main() -> int:
         if r.returncode == 0:
             fails.append("a garbage marker stream was accepted")
 
+        # 6. --clone: the output is a CoW clone patched then renamed, so the live file is never
+        #    written and a FAILED apply leaves the source byte-identical with nothing left behind.
+        run(binp, "apply", p("A"), p("P"), p("CL"), "--clone", "--block", str(BLK))
+        if Path(p("CL")).read_bytes() != B:
+            fails.append("--clone to a fresh output did not reproduce the target")
+        if Path(p("CL.clone")).exists():
+            fails.append("--clone left its staging file behind")
+        Path(p("SRC")).write_bytes(A)
+        r = run(binp, "apply", p("SRC"), p("P"), p("SRC"), "--clone", "--block", str(BLK))
+        if r.returncode != 0 or Path(p("SRC")).read_bytes() != B:
+            fails.append(f"--clone onto the source itself failed: rc={r.returncode} {r.stderr.strip()[-80:]}")
+        Path(p("SRC")).write_bytes(A)
+        r = run(binp, "apply", p("SRC"), p("P-trunc"), p("SRC"), "--clone", "--block", str(BLK))
+        if r.returncode == 0:
+            fails.append("--clone applied a truncated patch and said nothing")
+        if Path(p("SRC")).read_bytes() != A:
+            fails.append("a failed --clone apply CHANGED the source — the whole point of --clone")
+        if Path(p("SRC.clone")).exists():
+            fails.append("a failed --clone left its staging file behind")
+        r = run(binp, "apply", p("SRC"), p("P"), p("SRC"), "--clone", "--in-place", "--block", str(BLK))
+        if r.returncode == 0 or "--clone" not in (r.stdout + r.stderr):
+            fails.append("--clone --in-place was not refused (they contradict each other)")
+
     if fails:
         print("FAILED:")
         for f in fails:
             print("  ", f)
         return 1
     print("blockpatch: round trip, sha256 printout, 0x01-payload marker safety, short final block, "
-          "in-place apply, and four refusal guards all verified")
+          "in-place apply, four refusal guards, and --clone (never touches the live file, failed "
+          "apply leaves the source intact) all verified")
     return 0
 
 

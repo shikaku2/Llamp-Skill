@@ -85,10 +85,20 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
      readable source the mode prints the bytes per element the file proves plus the candidate
      geometries they allow, and invents no elements per block.
 
+ 14. --delta-plan's decision rules, served by fixture bytes through the injected head/rng seam
+     (no socket): identical bytes say nothing to fetch; a header-only edit fetches just the header
+     under a HOLDS payload-wide shift check with ONE sample per tensor; one changed tensor is
+     fetched whole while the rest reuse; a renamed tensor refuses as a different model and a dtype
+     change as re-quantized weight; a byte hidden between sample windows refuses with the published
+     digest differing and prints UNPROVEN identity when no digest is published. The rules mirror
+     Strata's planner (terminal/tools/local_delta.py), live-measured 2026-12-27 against the 37.6 GB
+     noPLE re-pair, where the planner's own answer was 4.59 GiB fetched / 86.9% reused against a
+     7.6% manifest truth — conservative by the 64 MiB probe budget, and stated as such.
+
 Probes 1-3 need a real .gguf. The ladder is: an in-window file in the search roots, then the pinned
 ggml-org test model already cached and re-hashed (no socket), then that model fetched, then - only if
 the cache was empty and the fetch failed - the best local file whatever its size, flagged.
-Probes 4-11 and 13 build their own fixtures and always run. Probe 12 dials out only when opted in.
+Probes 4-11, 13 and 14 build their own fixtures and always run. Probe 12 dials out only when opted in.
 
 Writer probes — the extract/merge/align/dedup half (was selftests/gguf-writer.py)
 -------------------------------------------------------------------------------
@@ -1248,6 +1258,153 @@ def hub_token_claims(tool: str) -> tuple:
     return fails, notes
 
 
+def delta_plan_claims(tool: str) -> tuple:
+    """Probe 14: the --delta-plan decision rules, served by fixture bytes — no socket opened.
+
+    delta_plan takes head/rng at CALL time, so patching gl.http_head/gl.http_range (and passing
+    the fakes explicitly) drives the whole remote path over fixture bytes. The rules are Strata's
+    planner rules (terminal/tools/local_delta.py), live-measured 2026-12-27 against a 37.6 GB
+    noPLE re-pin; what is claimed here is that the decision logic answers correctly on crafted
+    pairs, which is the part that refuses (a wrong refusal costs a download, a wrong pass costs
+    a corrupted model — the sha256 is the authority for the pass, and these fixtures pin that
+    authority's handling too):
+      1. the disk file IS the served bytes (published digest equal): nothing to fetch;
+      2. header-only edit, payload a uniform shift: fetches exactly the header, the payload-wide
+         check HOLDS, tensors proven by ONE sample each;
+      3. one tensor's bytes changed: the shift check fails, that tensor is fetched whole, the
+         rest reuse, header unchanged;
+      4. a tensor name missing on one side: refused as "not the same model";
+      5. a dtype change: refused — re-quantized weight has no copy to reuse;
+      6. a change no probe can see (hidden in the gap between sample windows) with the published
+         digest differing: refused as "no client-side oracle", never guessed at;
+      7. the same hidden change WITHOUT a published digest: UNPROVEN identity printed and a
+         clean return — there is no digest to contradict, so it is a caution, not a refusal.
+    """
+    import io
+    import contextlib
+    from importlib.machinery import SourceFileLoader
+
+    fails, notes = [], []
+    try:
+        gl = SourceFileLoader("gs_delta", tool).load_module()
+    except Exception as exc:                                   # noqa: BLE001
+        return [f"cannot import {tool} to drive --delta-plan: {exc!r}"], notes
+
+    base_plan = [("tok.weight", [512, 512], 0, blob(1 << 20, 1)),
+                 ("mlp.gate", [256, 256], 0, blob(1 << 20, 2)),
+                 ("mlp.down", [1024, 128], 0, blob(1 << 16, 3))]
+    kv0 = [("general.architecture", "s", "qwen2")]
+    kv_more = kv0 + [("general.name", "s", "Qwen3.8 repinned (longer template)")]
+
+    def plan_run(local, url, served, digest=True):
+        calls = {"head": 0, "range": 0}
+
+        def head(u, headers=None):
+            calls["head"] += 1
+            body = served[u]
+            if digest:
+                return len(body), hashlib.sha256(body).hexdigest(), "fixture: published digest"
+            return len(body), None, "fixture publishes no whole-file digest"
+
+        def rng(u, s, e, headers=None):
+            calls["range"] += 1
+            body = served[u][s:e + 1]
+            if len(body) != e - s + 1:
+                raise SystemExit(f"fake hub: out-of-range ask {s}-{e}")
+            return body
+
+        real = (gl.http_head, gl.http_range)
+        gl.http_head, gl.http_range = head, rng
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                try:
+                    gl.delta_plan(local, url, head=head, rng=rng)
+                    return out.getvalue(), None, calls
+                except SystemExit as exc:
+                    return out.getvalue(), str(exc), calls
+        finally:
+            gl.http_head, gl.http_range = real
+
+    with tempfile.TemporaryDirectory() as d:
+        def mk(name, plan, kv):
+            p = os.path.join(d, name)
+            build_gguf(p, plan, kv)
+            return p
+
+        url = "http://fixture.invalid/serve.gguf"
+
+        # 1. identical: the published digest already says so.
+        a = mk("a.gguf", base_plan, kv0)
+        out, rc, _ = plan_run(a, url, {url: open(a, "rb").read()})
+        if rc is not None or "nothing to fetch" not in out:
+            fails.append(f"--delta-plan on identical bytes said {rc or out[:120]!r} instead of "
+                         "nothing to fetch")
+
+        # 2. header-only edit: payload identical under the shift, fetched == the new header.
+        b = mk("b.gguf", base_plan, kv_more)
+        out, rc, calls = plan_run(a, url, {url: open(b, "rb").read()})
+        if rc is not None or "HOLDS" not in out or "grew by" not in out \
+                or "+ 0 tensor(s)" not in out or "one sample each" not in out:
+            fails.append(f"header-only pair planned wrong (rc={rc}): {out[-260:]!r}")
+        if calls["range"] > 150:
+            fails.append(f"a header-only edit cost {calls['range']} range GETs — the point of "
+                         "chunk-granular header diffing and one-sample proof is that it does not")
+
+        # 3. one tensor changed: fetched == that tensor; header unchanged; the rest reuse.
+        c_plan = [(n, dims, dt, blob(len(bd), 7) if n == "mlp.gate" else bd)
+                  for n, dims, dt, bd in base_plan]
+        c = mk("c.gguf", c_plan, kv0)
+        out, rc, _ = plan_run(a, url, {url: open(c, "rb").read()})
+        if rc is not None or "header unchanged" not in out or "+ 1 tensor(s)" not in out \
+                or "1.00 MiB" not in out or "failed" not in out:
+            fails.append(f"one-changed-tensor pair planned wrong (rc={rc}): {out[-260:]!r}")
+
+        # 4. name set differs: a different model, refused outright.
+        n_plan = [(n.replace("mlp.down", "mlp.up") if n == "mlp.down" else n, dims, dt, bd)
+                  for n, dims, dt, bd in base_plan]
+        n4 = mk("n.gguf", n_plan, kv0)
+        out, rc, _ = plan_run(a, url, {url: open(n4, "rb").read()})
+        if rc is None or "not the same model" not in rc:
+            fails.append(f"renamed tensor did not refuse as a different model: {rc or out[:120]!r}")
+
+        # 5. dtype changed: refused as re-quantized weight (same payload bytes, different label).
+        q_plan = [(n, dims, 8 if n == "tok.weight" else dt, bd)
+                  for n, dims, dt, bd in base_plan]
+        q5 = mk("q.gguf", q_plan, kv0)
+        out, rc, _ = plan_run(a, url, {url: open(q5, "rb").read()})
+        if rc is None or "dtype or shape" not in rc:
+            fails.append(f"dtype change did not refuse as re-quantized weight: {rc or out[:120]!r}")
+
+        # 6/7. the change no probe sees: a single byte inside the GAP between payload-wide
+        #    sample windows, on a one-tensor file so the single per-tensor sample (shift holds)
+        #    also misses it. With a published digest that is a refusal; without one it is a
+        #    caution, because nothing contradicts the match.
+        big = mk("big.gguf", [("big.weight", [256, 12288], 0, blob(3 << 20, 9))], kv0)
+        data = bytearray(open(big, "rb").read())
+        dst = gl.parse_gguf(big)["data_start"]
+        data[dst + 1_550_000] ^= 0xA5          # window k=31 ends 1,539,231; k=32 starts 1,572,864
+        hidden = os.path.join(d, "hidden.gguf")
+        with open(hidden, "wb") as f:
+            f.write(data)
+        out, rc, _ = plan_run(big, url, {url: data})
+        if rc is None or "no client-side oracle" not in rc:
+            fails.append(f"an unprobeable change with a differing digest was not refused: "
+                         f"{rc or out[:160]!r}")
+        out, rc, _ = plan_run(big, url, {url: data}, digest=False)
+        if rc is not None or "UNPROVEN identity" not in out:
+            fails.append(f"an unprobeable match with NO published digest should print UNPROVEN "
+                         f"identity and return, got rc={rc} out={out[-160:]!r}")
+
+    notes.append("--delta-plan fixture claims: identical bytes say nothing to fetch; a header-only "
+                 "edit fetches just the header with the shift check HOLDS and one sample per "
+                 "tensor (<150 range GETs on a 3 MiB fixture); a changed tensor is fetched whole "
+                 "while the rest reuse; name-set and dtype changes refuse as download; and a byte "
+                 "hidden between sample windows refuses with the published digest and prints "
+                 "UNPROVEN identity without one (the whole-file sha256 is the authority).")
+    return fails, notes
+
+
 def probe_sections() -> int:
     fails = []
     # the safetensors probe carries its own fixtures: it always runs, so a stale safetensors
@@ -1404,6 +1561,13 @@ def probe_sections() -> int:
     hf, hn = hub_token_claims(TOOL)
     fails += hf
     for line in hn:
+        print(line)
+
+    # 14. the --delta-plan decision rules, driven by fixture bytes through the same injected
+    #     head/rng seam the remote probes use: refuses and reuse-claims, without a socket.
+    dpf, dpn = delta_plan_claims(TOOL)
+    fails += dpf
+    for line in dpn:
         print(line)
 
     if fails:

@@ -40,6 +40,15 @@ Reader — the gguf-sections half
                                            A differing tensor prints the ABSOLUTE @file byte of
                                            its first difference in each file, and the two byte
                                            values there
+  gguf-llamp --delta-plan FILE URL    what it would take to bring the file ON DISK to the bytes
+                                           the URL serves, as a plan: same tensor names+dim+dtype
+                                           is the one patchable pair, per-tensor samples decide
+                                           COPY-from-disk vs FETCH-whole, and a name-set change,
+                                           a dtype/shape change or a change the samples cannot
+                                           locate is refused as a download — with the bytes a
+                                           patch would fetch against the bytes a re-download
+                                           would, and the whole-file sha256 the result must hash
+                                           to. It reads (ranges and samples) and writes nothing
   gguf-llamp --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
@@ -1756,6 +1765,197 @@ def shared_tensors(pa, pb, subs):
         print("\n  nothing matched on name+dims+room: these files share no comparable tensor.")
 
 
+# The worth-it question: what a re-pinned file on disk would need brought to the pinned URL's
+# bytes. These are the decision rules measured against the Gyro-M re-pins (a 37.6 GB noPLE pair
+# whose update fetched 2.8 GB / 7.5% where a re-download fetches 100%), so the names say where
+# each rule came from. The sample sizes mirror the Strata planner's (terminal/tools/local_delta.py).
+DELTA_HEADER_CHUNK = 1 << 16   # the header is compared at this granularity: a template edit is bytes, not pages
+DELTA_PROBE = 1 << 14          # one sample read's length: 16 KiB sees a whole-tensor change and is cheap to pay
+DELTA_PROBE_SLOTS = 4          # samples per tensor whose bytes are claimed unchanged (1 once the shift holds)
+DELTA_SHIFT_SAMPLES = 64       # the payload-wide shift check spreads this many reads over the whole payload
+DELTA_MAX_PROBE = 64 << 20     # whole-file probe budget; past it nothing can be claimed unchanged
+DELTA_FETCH_MAX = 0.75         # a plan fetching this much of the target loses to a full download
+
+
+def local_bytes(path, off, length):
+    """[off, off+length) of a local file, or a loud error at the exact byte where it ends short."""
+    with open(path, "rb") as fh:
+        fh.seek(off)
+        got = fh.read(length)
+    if len(got) != length:
+        raise SystemExit(f"{path} ends at byte {off + len(got):,}, before {off + length:,}")
+    return got
+
+
+def delta_plan(local, url, head=None, rng=None):
+    """Report what it would take to bring `local` to the bytes `url` serves — a plan, never a patch.
+
+    The rules are the ones the delta work measured at 37 GB scale (the Strata planner's, distilled):
+    the same tensor NAME SET with the same dims and dtype is the patchable pair — names differing
+    is a different model, a dtype or shape change is re-quantized weight. A payload-wide spread of
+    samples that matches decides whether every tensor can be proven by ONE sample instead of four.
+    The header is diffed at chunk granularity, so a template edit is fetched as its bytes, not as
+    its pages. Per tensor: samples equal and room equal means COPY from the disk file; samples
+    that differ or a moved span means FETCH that tensor whole. A change the samples miss while the
+    digests differ is refused — there is no client-side oracle for where it sits. The final
+    authority is the whole-file SHA-256 the server publishes (or the caller's pin): the plan is
+    an optimization only up to that hash. Nothing here writes or copies; the answer is
+    fetch-what, reuse-what, and why.
+    """
+    head = head or http_head          # resolved at CALL time, like parse_remote's fakes in the probe
+    rng = rng or http_range
+    if is_url(local):
+        raise SystemExit("--delta-plan LOCAL URL: the first argument is the file ON DISK whose "
+                         "worth-it question is being asked, the second the URL its bytes should "
+                         "match")
+    if not is_url(url):
+        raise SystemExit(f"{url}: not an http(s) URL — a delta plan needs the pinned server to "
+                         "ask, and a local second file is what --compare and --same-tensors are for")
+    a = parse_gguf(local)             # not a GGUF raises the same loud message the report half gives
+    b = parse_remote(url, head=head, rng=rng)
+    if b.get("format") != "gguf":
+        raise SystemExit(f"{url}: its bytes are a {b['format']} file; delta plans are GGUF to GGUF "
+                         "because the tensor table is what makes the patch cheap")
+    rem = b["remote"]
+    loc_sha = file_sha256(local)
+    print(f"delta-plan\n  disk {local}\n    {a['size']:,} B  sha256 {loc_sha} (computed here, whole file)")
+    print(f"  url  {url}\n    {rem['total']:,} B  "
+          + (f"published sha256 {rem['published_sha']} ({rem['published_how']})"
+             if rem["published_sha"] else f"no whole-file digest: {rem['published_how']}"))
+
+    if rem["published_sha"] and rem["published_sha"] == loc_sha:
+        print("  the file on disk is already the bytes the URL serves (whole-file digests equal): "
+              "nothing to fetch")
+        return
+    if not rem["published_sha"]:
+        print(f"  caution: the server publishes no whole-file digest, so a patched file can be "
+              f"verified only against a pin the caller supplies — the plan below is unproven "
+              f"without one")
+
+    if set(a["tensors"]) != set(b["tensors"]):
+        na, nb = sorted(set(a["tensors"]) - set(b["tensors"])), sorted(set(b["tensors"]) - set(a["tensors"]))
+        raise SystemExit(f"refused: not the same model — the tensor names differ "
+                         f"({a['n_tensors']} on disk, {b['n_tensors']} pinned; e.g. disk-only "
+                         f"{na[:3]}, pinned-only {nb[:3]}). Re-download; a name-set change is a "
+                         f"different file, not an edited one")
+    moved = [n for n in a["tensor_order"]
+             if a["tensors"][n][:2] != b["tensors"][n][:2]]      # dims and dtype; offsets are decided by the sampler
+    if moved:
+        raise SystemExit(f"refused: {len(moved)} tensor(s) changed dtype or shape between the two "
+                         f"files (e.g. {moved[:3]}) — re-quantized or reshaped weights have no "
+                         f"per-tensor copy to reuse; download")
+
+    span_a = {n: a["tensor_info"][n]["span"] for n in a["tensors"]}
+    span_b = {n: b["tensor_info"][n]["span"] for n in b["tensors"]}
+    probe_bytes, budget_hit = 0, False
+
+    # Payload-wide check: same payload size makes a header edit a UNIFORM shift of the weights.
+    # Spread samples that hold pay the patch (each tensor then needs one sample instead of four);
+    # a failure (a re-layout, a requant) does not refuse anything — tensors decide individually.
+    shift_ok = False
+    pl_old, pl_new = a["data_region"], b["data_region"]
+    if pl_old == pl_new >= DELTA_PROBE:
+        shift_ok = True
+        step = max(DELTA_PROBE, pl_new // DELTA_SHIFT_SAMPLES)
+        for x in range(0, pl_new - DELTA_PROBE + 1, step):
+            probe_bytes += DELTA_PROBE
+            if rng(url, b["data_start"] + x, b["data_start"] + x + DELTA_PROBE - 1) \
+                    != local_bytes(local, a["data_start"] + x, DELTA_PROBE):
+                shift_ok = False
+                break
+
+    # The header, chunk by chunk: only the differing chunks (and header bytes the disk file does
+    # not have) are what a patch would fetch — a template edit costs bytes, not pages.
+    head_cmp = min(a["data_start"], b["data_start"])
+    head_fetch = 0
+    for start in range(0, head_cmp, DELTA_HEADER_CHUNK):
+        take = min(DELTA_HEADER_CHUNK, head_cmp - start)
+        probe_bytes += take
+        if rng(url, start, start + take - 1) != local_bytes(local, start, take):
+            head_fetch += take
+    if b["data_start"] > head_cmp:
+        head_fetch += b["data_start"] - head_cmp
+
+    # The payloads in the pinned file's order: a tensor whose own samples match the bytes on disk
+    # is copied from where it sits there; a tensor whose bytes or room moved is fetched whole.
+    # A wrong sample costs a failed patch and a download, never a wrong model: the whole-file
+    # sha256 is the authority that says so.
+    copied_n = fetched_n = tensor_fetch = pad_fetch = 0
+    cursor = b["data_start"]
+    for n in sorted(b["tensors"], key=lambda t: b["tensors"][t][2]):
+        off = b["data_start"] + b["tensors"][n][2]
+        length = span_b[n]
+        if off > cursor:                          # alignment padding before the tensor
+            same_place = (a["data_start"] == b["data_start"]
+                          and a["tensors"][n][2] == b["tensors"][n][2] and span_a[n] == length)
+            if not same_place:
+                pad_fetch += off - cursor
+        src = a["data_start"] + a["tensors"][n][2]
+        if length and span_a[n] == length:
+            take = min(DELTA_PROBE, length)
+            chosen = [0] if length <= DELTA_PROBE or shift_ok \
+                else [i * (length - take) // (DELTA_PROBE_SLOTS - 1) for i in range(DELTA_PROBE_SLOTS)]
+            if probe_bytes + take * len(chosen) > DELTA_MAX_PROBE:
+                same, budget_hit = False, True    # out of probe budget: nothing further is claimed unchanged
+            else:
+                same = True
+                for s in chosen:
+                    probe_bytes += take
+                    if rng(url, off + s, off + s + take - 1) != local_bytes(local, src + s, take):
+                        same = False
+                        break
+            if same:
+                copied_n += 1
+            else:
+                fetched_n += 1
+                tensor_fetch += length
+        elif length:                              # the pinned file gives this tensor different room
+            fetched_n += 1
+            tensor_fetch += length
+        cursor = off + length
+    tail_fetch = max(rem["total"] - cursor, 0)
+    fetched = head_fetch + tensor_fetch + pad_fetch + tail_fetch
+    total = rem["total"]
+
+    if not (head_fetch or tensor_fetch or pad_fetch or tail_fetch):
+        if rem["published_sha"]:
+            raise SystemExit("refused: the header, the tensor table and every sampled tensor match "
+                             "the pinned file — yet the published whole-file digest differs, so the "
+                             "change sits exactly where no probe looked. There is no client-side "
+                             "oracle for that; download, or download and run --same-tensors to find "
+                             "it byte for byte")
+        print("\n  UNPROVEN identity: the header, the tensor table and every sampled tensor match "
+              "the served file, and nothing would be fetched — but this server publishes no "
+              "whole-file digest, so nothing here proves the file on disk IS those bytes. A change "
+              "sitting exactly where no probe looked would go unnoticed. If you have the digest "
+              "from elsewhere, compare it against the sha256 printed above.")
+        return
+    if fetched >= DELTA_FETCH_MAX * total:
+        raise SystemExit(f"refused: the plan would fetch {human(fetched)} = {fetched / total:.0%} "
+                         f"of the pinned file. A full download fetches {human(total)}: one GET "
+                         f"beats a plan of one range per fetched run")
+    shift = b["data_start"] - a["data_start"]
+    head_word = ("unchanged" if shift == 0 and head_fetch == 0
+                 else f"edited at the same size" if shift == 0
+                 else f"grew by {shift} B" if shift > 0 else f"shrank by {-shift} B")
+    pin = f" to {rem['published_sha']}" if rem["published_sha"] else " to the caller's own pin"
+    reuse = total - fetched
+    print(f"\n  same model: {b['n_tensors']} tensors, names+dim+dtype identical; header {head_word}")
+    if pl_old == pl_new >= DELTA_PROBE:
+        print(f"  payload-wide shift check: {'HOLDS' if shift_ok else 'failed'} — tensors were "
+              f"proven by {'one sample each' if shift_ok else f'{DELTA_PROBE_SLOTS} samples each'}")
+    print(f"  planning cost {human(probe_bytes)} of ranged reads over the wire"
+          + (f", and the {human(DELTA_MAX_PROBE)} probe budget ran out: the tensors after it are "
+             f"counted as fetched, not sampled" if budget_hit else ""))
+    print(f"  would fetch  {human(fetched)} = {fetched / total:.1%} of the pinned file "
+          f"(changed header {human(head_fetch)} + {fetched_n} tensor(s) {human(tensor_fetch)} + "
+          f"padding {human(pad_fetch + tail_fetch)})")
+    print(f"  would reuse  {human(reuse)} = {reuse / total:.1%}, copied from the file on disk "
+          f"({copied_n} tensor(s) proven at their bytes)")
+    print(f"  a re-download fetches {human(total)}; a patched file is the pinned file only once "
+          f"it hashes{pin}")
+
+
 def fmt_value(v):
     if isinstance(v, list):
         head = ", ".join(str(x) for x in v[:12])
@@ -3332,6 +3532,11 @@ def reader_main(args):
                              "layout questions for a remote file, and equal whole-file digests "
                              "prove identity; for a byte-level diff, download the remote side first")
         shared_tensors(args[0], args[1], args[2:])
+    elif mode == "--delta-plan":
+        if len(args) != 2:
+            raise SystemExit(f"usage: {PROG} --delta-plan FILE URL — the file on disk first, "
+                             "the URL its bytes should match")
+        delta_plan(args[0], args[1])
     elif mode == "--block-sizes":
         if not args:
             raise SystemExit(f"usage: {PROG} --block-sizes FILE|DIR|URL [SUBSTR …]")
@@ -3492,6 +3697,7 @@ def writer_main(args):
 USAGE = (f"usage: {PROG} FILE|DIR|URL… | --compare A B | --same-tensors A B [SUBSTR…] | "
          "--keys FILE|DIR|URL [SUBSTR…] | --tensors FILE|DIR|URL [SUBSTR…] | "
          "--groups FILE|DIR|URL [SUBSTR…] | --block-sizes FILE|DIR|URL [SUBSTR…] | "
+         "--delta-plan FILE URL (what a re-pin on disk would fetch vs re-download; reads, writes nothing) | "
          "--sha FILE|DIR… (a URL gives the hub's whole-file digest, not a payload hash) | "
          "--json FILE|DIR|URL [--with-tensors]\n"
          f"       {PROG} extract SRC OUT [PATTERN…] | merge A B OUT | list SRC [PATTERN…] | "
