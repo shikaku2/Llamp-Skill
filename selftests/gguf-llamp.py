@@ -97,8 +97,9 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
 
  15. --repair, on the same fixture-bytes seam: two corrupt blocks restore byte-exact at exactly
      two written 1 MiB blocks; a whole, correct file early-exits with ZERO range GETs; a
-     truncated file (the partial-download shape) completes to the pinned bytes; a file longer
-     than the server and a URL with no published digest (and no --sha256) refuse before
+     truncated file (the partial-download shape) completes to the pinned bytes; a file LONGER
+     than the server (the header-shrank re-pin) repairs with the clone truncated to the
+     server's length; a URL with no published digest (and no --sha256) refuses before
      fetching; and a pin the served bytes cannot produce refuses AFTER writing, leaving the
      live file byte-identical with no .repair staging clone — the flow is Strata's
      repair_download over the blockpatch grid with blockpatch --clone safety and the
@@ -1425,7 +1426,8 @@ def repair_claims(tool: str) -> tuple:
       2. a whole, correct file: early exit, ZERO range calls;
       3. a truncated file (the partial-download shape): the missing tail is written, result
          hashes to the pin;
-      4. a file LONGER than the server: refused before anything is fetched;
+      4. a file LONGER than the server (the header-shrank re-pin): repaired, with the clone
+         truncated to the server's length at the end;
       5. no published digest and no pin: refused — a repair needs a digest to end on;
       6. a pin the server's bytes cannot produce: refused AFTER writing, with the live file
          byte-identical and no .repair staging file left behind.
@@ -1514,15 +1516,16 @@ def repair_claims(tool: str) -> tuple:
             fails.append(f"--repair did not complete a partial download to the pinned bytes "
                          f"(rc={rc}): {out[-200:]!r}")
 
-        # 4. longer than the server: refused, nothing fetched.
+        # 4. longer than the server (the header-shrank re-pin shape): repaired, and the clone
+        #    ends truncated to the server's length.
         lg = os.path.join(d, "lg.gguf")
         with open(lg, "wb") as f:
             f.write(served_bytes + b"x" * (1 << 20))
-        out, rc, calls = repair_run(lg, url, served)
-        if rc is None or "longer than" not in rc or calls["range"] != 0:
-            fails.append(f"a longer-than-server file was not refused before fetching: {rc!r}")
-        if open(lg, "rb").read() != served_bytes + b"x" * (1 << 20):
-            fails.append("--repair touched the refused file")
+        out, rc, _ = repair_run(lg, url, served)
+        if rc is not None or open(lg, "rb").read() != served_bytes \
+                or "LONGER" not in out or "truncating" not in out:
+            fails.append(f"a longer-than-server file did not repair to the served bytes with a "
+                         f"truncation note (rc={rc}): {out[-200:]!r}")
 
         # 5. no digest, no pin: refused.
         out, rc, _ = repair_run(b, url, served, digest=False, pin=None)

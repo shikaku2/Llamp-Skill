@@ -2026,14 +2026,14 @@ def repair(local, url, pin=None, head=None, rng=None):
         print(f"  note: the caller's pin and the server's published digest ({pub_how}) differ; "
               f"the caller's pin {pin} is the authority this repair ends on")
     loc_size = os.path.getsize(local)
-    if loc_size > total:
-        raise SystemExit(f"{local} is {loc_size:,} B, longer than the {total:,} B the URL "
-                         "serves — a longer file is not a damaged copy of this one; refusing")
+    extra = max(loc_size - total, 0)
     loc_sha = file_sha256(local) if loc_size == total else None
 
     print(f"repair\n  disk {local}\n    {loc_size:,} B of {total:,} B on the server"
           + (f"\n    sha256 {loc_sha} (computed here, whole file)"
-             if loc_sha else "    (short: a partial download)"))
+             if loc_sha else "    (short: a partial download)")
+          + (f"\n    the disk file is {extra:,} B LONGER: the repair ends by truncating the "
+             f"clone to the server's length" if extra else ""))
     print(f"  url  {url}\n    authority sha256 {expected}"
           + ("" if pin else f"  ({pub_how})"))
 
@@ -2061,6 +2061,8 @@ def repair(local, url, pin=None, head=None, rng=None):
                         out.write(a)
                         written += len(a)
                         blocks += 1
+            if extra:
+                out.truncate(total)      # the server's file is shorter; the clone ends at its length
             out.flush()
             os.fsync(out.fileno())
         got = file_sha256(tmp)
