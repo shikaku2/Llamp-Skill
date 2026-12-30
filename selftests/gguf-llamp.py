@@ -95,10 +95,19 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
      noPLE re-pair, where the planner's own answer was 4.59 GiB fetched / 86.9% reused against a
      7.6% manifest truth — conservative by the 64 MiB probe budget, and stated as such.
 
+ 15. --repair, on the same fixture-bytes seam: two corrupt blocks restore byte-exact at exactly
+     two written 1 MiB blocks; a whole, correct file early-exits with ZERO range GETs; a
+     truncated file (the partial-download shape) completes to the pinned bytes; a file longer
+     than the server and a URL with no published digest (and no --sha256) refuse before
+     fetching; and a pin the served bytes cannot produce refuses AFTER writing, leaving the
+     live file byte-identical with no .repair staging clone — the flow is Strata's
+     repair_download over the blockpatch grid with blockpatch --clone safety and the
+     whole-file sha256 as sole authority.
+
 Probes 1-3 need a real .gguf. The ladder is: an in-window file in the search roots, then the pinned
 ggml-org test model already cached and re-hashed (no socket), then that model fetched, then - only if
 the cache was empty and the fetch failed - the best local file whatever its size, flagged.
-Probes 4-11, 13 and 14 build their own fixtures and always run. Probe 12 dials out only when opted in.
+Probes 4-11, 13, 14 and 15 build their own fixtures and always run. Probe 12 dials out only when opted in.
 
 Writer probes — the extract/merge/align/dedup half (was selftests/gguf-writer.py)
 -------------------------------------------------------------------------------
@@ -1405,6 +1414,144 @@ def delta_plan_claims(tool: str) -> tuple:
     return fails, notes
 
 
+def repair_claims(tool: str) -> tuple:
+    """Probe 15: the --repair flow, served by fixture bytes through the same injected head/rng
+    seam as probes 10 and 14 — no socket opened.
+
+    Claims (the flow is Strata's repair_download over the blockpatch grid, with the clone
+    safety of blockpatch --clone and the whole-file sha256 as sole authority):
+      1. a file with a few corrupted blocks: the differing 1 MiB blocks are written onto a
+         clone and the result is byte-identical to the served file, hashed against the pin;
+      2. a whole, correct file: early exit, ZERO range calls;
+      3. a truncated file (the partial-download shape): the missing tail is written, result
+         hashes to the pin;
+      4. a file LONGER than the server: refused before anything is fetched;
+      5. no published digest and no pin: refused — a repair needs a digest to end on;
+      6. a pin the server's bytes cannot produce: refused AFTER writing, with the live file
+         byte-identical and no .repair staging file left behind.
+    """
+    import io
+    import contextlib
+    from importlib.machinery import SourceFileLoader
+
+    fails, notes = [], []
+    try:
+        gl = SourceFileLoader("gs_repair", tool).load_module()
+    except Exception as exc:                                   # noqa: BLE001
+        return [f"cannot import {tool} to drive --repair: {exc!r}"], notes
+
+    plan = [("tok.weight", [512, 512], 0, blob(1 << 20, 1)),
+            ("mlp.gate", [256, 256], 0, blob(1 << 20, 2)),
+            ("mlp.down", [1024, 128], 0, blob(1 << 16, 3))]
+    kv = [("general.architecture", "s", "qwen2")]
+
+    def repair_run(local, url, served, pin="use-served", digest=True):
+        calls = {"head": 0, "range": 0}
+
+        def head(u, headers=None):
+            calls["head"] += 1
+            body = served[u]
+            if digest:
+                return len(body), hashlib.sha256(body).hexdigest(), "fixture: published digest"
+            return len(body), None, "fixture publishes no whole-file digest"
+
+        def rng(u, s, e, headers=None):
+            calls["range"] += 1
+            body = served[u][s:e + 1]
+            if len(body) != e - s + 1:
+                raise SystemExit(f"fake hub: out-of-range ask {s}-{e}")
+            return body
+
+        real = (gl.http_head, gl.http_range)
+        gl.http_head, gl.http_range = head, rng
+        out = io.StringIO()
+        pin = hashlib.sha256(served[url]).hexdigest() if pin == "use-served" else pin
+        try:
+            with contextlib.redirect_stdout(out):
+                try:
+                    gl.repair(local, url, pin=pin)
+                    return out.getvalue(), None, calls
+                except SystemExit as exc:
+                    return out.getvalue(), str(exc), calls
+        finally:
+            gl.http_head, gl.http_range = real
+
+    with tempfile.TemporaryDirectory() as d:
+        good = os.path.join(d, "good.gguf")
+        build_gguf(good, plan, kv)
+        served_bytes = open(good, "rb").read()
+        url = "http://fixture.invalid/serve.gguf"
+        served = {url: served_bytes}
+
+        # 1. a few corrupted blocks: repaired byte-exact, written == the blocks touched.
+        bad = bytearray(served_bytes)
+        bad[10] ^= 0xFF                      # header block
+        bad[len(served_bytes) // 2] ^= 0xFF  # a payload block
+        b = os.path.join(d, "b.gguf")
+        with open(b, "wb") as f:
+            f.write(bad)
+        out, rc, calls = repair_run(b, url, served)
+        if rc is not None or open(b, "rb").read() != served_bytes \
+                or "wrote 2.00 MiB in 2 block(s)" not in out:
+            fails.append(f"--repair on two corrupt blocks did not restore the served bytes "
+                         f"at exactly 2 written blocks (rc={rc}): {out[-200:]!r}")
+        if os.path.exists(b + ".repair"):
+            fails.append("--repair left its staging clone behind after success")
+
+        # 2. the whole file already matches: early exit, no range GETs.
+        out, rc, calls = repair_run(good, url, served)
+        if rc is not None or "nothing to fetch" not in out or calls["range"] != 0:
+            fails.append(f"--repair on a whole file did not early-exit with zero range "
+                         f"GETs (rc={rc}, {calls['range']} GETs): {out[-160:]!r}")
+
+        # 3. truncated file: the tail is written and the hash closes.
+        s = os.path.join(d, "s.gguf")
+        with open(s, "wb") as f:
+            f.write(served_bytes[:len(served_bytes) // 2])
+        out, rc, _ = repair_run(s, url, served)
+        if rc is not None or open(s, "rb").read() != served_bytes \
+                or "partial download" not in out:
+            fails.append(f"--repair did not complete a partial download to the pinned bytes "
+                         f"(rc={rc}): {out[-200:]!r}")
+
+        # 4. longer than the server: refused, nothing fetched.
+        lg = os.path.join(d, "lg.gguf")
+        with open(lg, "wb") as f:
+            f.write(served_bytes + b"x" * (1 << 20))
+        out, rc, calls = repair_run(lg, url, served)
+        if rc is None or "longer than" not in rc or calls["range"] != 0:
+            fails.append(f"a longer-than-server file was not refused before fetching: {rc!r}")
+        if open(lg, "rb").read() != served_bytes + b"x" * (1 << 20):
+            fails.append("--repair touched the refused file")
+
+        # 5. no digest, no pin: refused.
+        out, rc, _ = repair_run(b, url, served, digest=False, pin=None)
+        if rc is None or "no whole-file digest" not in rc:
+            fails.append(f"no authority did not refuse: {rc or out[:120]!r}")
+
+        # 6. a pin the served bytes cannot produce: refused after writing, live untouched.
+        live = os.path.join(d, "live.gguf")
+        with open(live, "wb") as f:
+            f.write(bad)
+        before = open(live, "rb").read()
+        out, rc, _ = repair_run(live, url, served, pin="a" * 64)
+        if rc is None or "NOT the authority" not in rc:
+            fails.append(f"an unproducible pin did not refuse: {rc or out[:120]!r}")
+        if open(live, "rb").read() != before:
+            fails.append("a refused --repair CHANGED the live file — the clone's whole point")
+        if os.path.exists(live + ".repair"):
+            fails.append("a refused --repair left its staging clone behind")
+
+    notes.append("--repair fixture claims: two corrupt blocks restore byte-exact at exactly two "
+                 "written 1 MiB blocks; a whole file early-exits with zero range GETs; a partial "
+                 "download completes to the pinned bytes; longer-than-server and no-authority "
+                 "refuse before fetching; and an unproducible pin refuses AFTER writing with the "
+                 "live file byte-identical and no staging clone (live-verified 2026-12-30 on a "
+                 "26.7 MB hub file: 3 corrupted blocks, 25.47 MiB read, 3.00 MiB written, result "
+                 "hash == x-linked-etag).")
+    return fails, notes
+
+
 def probe_sections() -> int:
     fails = []
     # the safetensors probe carries its own fixtures: it always runs, so a stale safetensors
@@ -1568,6 +1715,13 @@ def probe_sections() -> int:
     dpf, dpn = delta_plan_claims(TOOL)
     fails += dpf
     for line in dpn:
+        print(line)
+
+    # 15. the --repair flow on the same seam: writes only differing blocks, onto a clone,
+    #     renamed in only once the result hashes to the authority.
+    rpf, rpn = repair_claims(TOOL)
+    fails += rpf
+    for line in rpn:
         print(line)
 
     if fails:

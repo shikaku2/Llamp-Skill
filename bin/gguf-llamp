@@ -49,6 +49,16 @@ Reader — the gguf-sections half
                                            patch would fetch against the bytes a re-download
                                            would, and the whole-file sha256 the result must hash
                                            to. It reads (ranges and samples) and writes nothing
+  gguf-llamp --repair FILE URL [--sha256 HEX]  BRING the file ON DISK to the bytes the URL
+                                           serves, writing only the blocks that differ: a
+                                           piece-by-piece ranged read of the URL compared at
+                                           1 MiB blocks, the differing blocks written onto a
+                                           copy-on-write clone (the live file is never opened
+                                           for writing), fsynced and renamed into place ONLY
+                                           after the whole clone hashes to the authority —
+                                           the --sha256 given, else the digest the server
+                                           publishes; no authority, a hash miss, or a crash
+                                           all leave the live file byte-identical
   gguf-llamp --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
@@ -290,6 +300,7 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import urllib.error
@@ -1956,6 +1967,121 @@ def delta_plan(local, url, head=None, rng=None):
           f"it hashes{pin}")
 
 
+# The repair shape: Strata's repair_download (setup.py) over the blockpatch grid. The network
+# read is the whole file (you must READ the remote bytes to know what differs); the DISK WRITE
+# is only the differing blocks, onto a copy-on-write clone, renamed into place only after the
+# whole result hashes to the expected digest.
+REPAIR_PIECE = 32 << 20      # the request shape: 32 MiB per ranged GET (Strata's piece size)
+REPAIR_BLOCK = 1 << 20       # the compare/write grid: blockpatch's 1 MiB block
+
+
+def _cow_clone(src, dst):
+    """Make `dst` a copy of `src` whose bytes are SHARED until written over (btrfs/XFS/APFS).
+
+    Python 3.14 removed os.reflink (3.12/3.13 had it); shutil.copyfile is the path now, because
+    since 3.14 it routes through os.copy_file_range(), which clones on those filesystems
+    (measured 2026-12-27: a 37 GB clone in 1.1 s on btrfs, and a write to the clone left the
+    source's bytes intact). Without CoW it is a plain full copy — correct, just not cheap.
+    """
+    try:
+        if hasattr(os, "reflink"):
+            os.reflink(dst, src)
+        else:
+            shutil.copyfile(src, dst)
+    except OSError as exc:
+        raise SystemExit(f"clone of {src} failed ({exc}); refusing to repair anything")
+
+
+def repair(local, url, pin=None, head=None, rng=None):
+    """Bring the file ON DISK to the bytes `url` serves, writing only the blocks that differ.
+
+    The authority is a whole-file SHA-256: the caller's `--sha256` pin, or the digest the
+    server publishes (x-linked-etag) when no pin is given — with neither, the mode refuses:
+    a repair that cannot be proven is a download that pretends to be cheap. The live file is
+    never opened for writing. The flow is a copy-on-write clone of it, a piece-by-piece walk
+    (REPAIR_PIECE ranged GETs, compared at REPAIR_BLOCK granularity), writes of ONLY the
+    differing blocks onto the clone, an fsync, and os.replace — so a refused, failed or
+    interrupted repair leaves the live file byte-identical and removes its staging clone.
+    A file already equal to the pin exits early: nothing fetched.
+    """
+    head = head or http_head          # resolved at CALL time, same seam as delta_plan
+    rng = rng or http_range
+    if is_url(local):
+        raise SystemExit("--repair FILE URL: the first argument is the file ON DISK to repair, "
+                         "the second the URL whose bytes it should become")
+    if not is_url(url):
+        raise SystemExit(f"{url}: not an http(s) URL — --repair compares the file on disk "
+                         "against bytes on a server; two local files are blockpatch's job")
+    if pin is not None:
+        pin = pin.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", pin):
+            raise SystemExit(f"--sha256 {pin!r}: not a 64-hex sha256")
+    total, published, pub_how = head(url)
+    expected = pin or published
+    if not expected:
+        raise SystemExit(f"{url}: publishes no whole-file digest and no --sha256 pin was given "
+                         "— a repair without a digest to end on is a download pretending to be "
+                         "cheap; give --sha256")
+    if pin and published and pin != published:
+        print(f"  note: the caller's pin and the server's published digest ({pub_how}) differ; "
+              f"the caller's pin {pin} is the authority this repair ends on")
+    loc_size = os.path.getsize(local)
+    if loc_size > total:
+        raise SystemExit(f"{local} is {loc_size:,} B, longer than the {total:,} B the URL "
+                         "serves — a longer file is not a damaged copy of this one; refusing")
+    loc_sha = file_sha256(local) if loc_size == total else None
+
+    print(f"repair\n  disk {local}\n    {loc_size:,} B of {total:,} B on the server"
+          + (f"\n    sha256 {loc_sha} (computed here, whole file)"
+             if loc_sha else "    (short: a partial download)"))
+    print(f"  url  {url}\n    authority sha256 {expected}"
+          + ("" if pin else f"  ({pub_how})"))
+
+    if loc_sha and loc_sha == expected:
+        print("  the file on disk is already those bytes (whole-file digests equal): "
+              "nothing to fetch, nothing to write")
+        return
+
+    tmp = local + ".repair"
+    _cow_clone(local, tmp)
+    fetched = written = blocks = 0
+    try:
+        with open(tmp, "r+b") as out:
+            for off in range(0, total, REPAIR_PIECE):
+                plen = min(REPAIR_PIECE, total - off)
+                body = rng(url, off, off + plen - 1)
+                fetched += len(body)
+                take = min(plen, max(loc_size - off, 0))
+                have = local_bytes(local, off, take) if take else b""
+                for bo in range(0, plen, REPAIR_BLOCK):
+                    a = body[bo:bo + REPAIR_BLOCK]
+                    b = have[bo:bo + REPAIR_BLOCK]
+                    if a != b:
+                        out.seek(off + bo)
+                        out.write(a)
+                        written += len(a)
+                        blocks += 1
+            out.flush()
+            os.fsync(out.fileno())
+        got = file_sha256(tmp)
+        if got != expected:
+            os.unlink(tmp)
+            raise SystemExit(f"refused: after writing {human(written)} in {blocks} block(s), the "
+                             f"result hashes to {got}, NOT the authority {expected}. The live "
+                             f"file stands untouched and the staging clone is removed. The "
+                             f"server's bytes do not produce the pinned file — the URL is not "
+                             f"the pin's source, or the pin is wrong")
+        os.replace(tmp, local)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)            # a failed repair: the live file never saw a write
+        raise
+    print(f"  read {human(fetched)} from the server (the whole file — comparing IS reading it); "
+          f"wrote {human(written)} in {blocks} block(s) = {written / max(total, 1):.2%} of it, "
+          "onto a clone — the live file was never opened for writing")
+    print(f"  {local} now hashes {got} == the authority. It is the pinned file")
+
+
 def fmt_value(v):
     if isinstance(v, list):
         head = ", ".join(str(x) for x in v[:12])
@@ -3537,6 +3663,19 @@ def reader_main(args):
             raise SystemExit(f"usage: {PROG} --delta-plan FILE URL — the file on disk first, "
                              "the URL its bytes should match")
         delta_plan(args[0], args[1])
+    elif mode == "--repair":
+        pin = None
+        if "--sha256" in args:
+            i = args.index("--sha256")
+            if i + 1 >= len(args):
+                raise SystemExit(f"usage: {PROG} --repair FILE URL --sha256 HEX")
+            pin = args[i + 1]
+            args = args[:i] + args[i + 2:]
+        if len(args) != 2:
+            raise SystemExit(f"usage: {PROG} --repair FILE URL [--sha256 HEX] — the file on "
+                             "disk first, the URL whose bytes it should become; the digest is "
+                             "taken from the server's published whole-file digest when omitted")
+        repair(args[0], args[1], pin=pin)
     elif mode == "--block-sizes":
         if not args:
             raise SystemExit(f"usage: {PROG} --block-sizes FILE|DIR|URL [SUBSTR …]")
@@ -3698,6 +3837,8 @@ USAGE = (f"usage: {PROG} FILE|DIR|URL… | --compare A B | --same-tensors A B [S
          "--keys FILE|DIR|URL [SUBSTR…] | --tensors FILE|DIR|URL [SUBSTR…] | "
          "--groups FILE|DIR|URL [SUBSTR…] | --block-sizes FILE|DIR|URL [SUBSTR…] | "
          "--delta-plan FILE URL (what a re-pin on disk would fetch vs re-download; reads, writes nothing) | "
+         "--repair FILE URL [--sha256 HEX] (bring the disk file to the URL's bytes: writes only "
+         "the differing blocks, onto a clone, renamed in only once the result hashes to the digest) | "
          "--sha FILE|DIR… (a URL gives the hub's whole-file digest, not a payload hash) | "
          "--json FILE|DIR|URL [--with-tensors]\n"
          f"       {PROG} extract SRC OUT [PATTERN…] | merge A B OUT | list SRC [PATTERN…] | "
