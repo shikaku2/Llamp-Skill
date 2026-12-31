@@ -58,7 +58,13 @@ Reader — the gguf-sections half
                                            after the whole clone hashes to the authority —
                                            the --sha256 given, else the digest the server
                                            publishes; no authority, a hash miss, or a crash
-                                           all leave the live file byte-identical
+                                           all leave the live file byte-identical. THE exact
+                                           fallback: it parses nothing, so it completes partial
+                                           downloads and repairs files whose structure is too
+                                           damaged for --delta-apply (broken header, big diff,
+                                           changed tensors); its wire is the WHOLE file, so for
+                                           an intact same-model GGUF re-pin --delta-apply is
+                                           the cheaper door
   gguf-llamp --delta-apply FILE URL [--sha256 HEX]  RUN the --delta-plan: fetch ONLY the ranges
                                            it names (changed tensors whole, edited header
                                            bytes), copy the proven tensors from the disk file,
@@ -67,7 +73,13 @@ Reader — the gguf-sections half
                                            is the sole authority: the samples that call a tensor
                                            unchanged are a guess, and a result that does not
                                            hash to the authority is discarded with the live file
-                                           untouched. Wire = what the plan fetches, not the file
+                                           untouched. Wire = what the plan fetches, not the file.
+                                           It parses both sides, so when it refuses — truncated
+                                           or unparseable disk file, a plan fetching >=75%, a
+                                           layout change, a hash the samples cannot close —
+                                           --repair is the fallback that converges on any bytes
+                                           (measured on the same corrupted jina Q2_K: apply
+                                           7.65 MB wire / 138 s, repair 78.8 MB / 62 s)
   gguf-llamp --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
