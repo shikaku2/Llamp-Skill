@@ -108,7 +108,7 @@ safetensors probe — synthesizes its own fixtures, so it runs on any box, no do
 Probes 1-3 need a real .gguf. The ladder is: an in-window file in the search roots, then the pinned
 ggml-org test model already cached and re-hashed (no socket), then that model fetched, then - only if
 the cache was empty and the fetch failed - the best local file whatever its size, flagged.
-Probes 4-11, 13, 14 and 15 build their own fixtures and always run. Probe 12 dials out only when opted in.
+Probes 4-11, 13, 14, 15 and 16 build their own fixtures and always run. Probe 12 dials out only when opted in.
 
 Writer probes — the extract/merge/align/dedup half (was selftests/gguf-writer.py)
 -------------------------------------------------------------------------------
@@ -1555,6 +1555,203 @@ def repair_claims(tool: str) -> tuple:
     return fails, notes
 
 
+def delta_apply_claims(tool: str) -> tuple:
+    """Probe 16: --delta-apply, the executor of --delta-plan, on the same injected head/rng seam.
+
+    Claims (the plan is sampling — the whole-file sha256 is the sole authority):
+      1. a header edit (same tensors, grown header): the patch fetches the header diff only,
+         copies the shifted tensors, and the result is byte-identical to the served file;
+      2. ONE changed tensor: the wire is that tensor's span and nothing else (header and the
+         other tensors are copied), result byte-identical;
+      3. a whole, correct file: early exit, ZERO range GETs;
+      4. no published digest and no pin: refused before any range GET;
+      5. a pin the served bytes cannot produce: refused AFTER writing, live byte-identical,
+         no .delta staging clone left;
+      6. every tensor changed: refused as a download (>= 75% fetched), before any write.
+    """
+    import io
+    import contextlib
+    from importlib.machinery import SourceFileLoader
+
+    fails, notes = [], []
+    try:
+        gl = SourceFileLoader("gs_dapply", tool).load_module()
+    except Exception as exc:                                   # noqa: BLE001
+        return [f"cannot import {tool} to drive --delta-apply: {exc!r}"], notes
+
+    plan = [("tok.weight", [512, 512], 0, blob(1 << 20, 1)),
+            ("mlp.gate", [256, 256], 0, blob(1 << 20, 2)),
+            ("mlp.down", [1024, 128], 0, blob(1 << 16, 3))]
+    kv_small = [("general.architecture", "s", "qwen2")]
+    kv_big = kv_small + [("local.pad", "s", "x" * 300_000)]
+
+    def pre_plan(local, url, served):
+        """Run the planner on the same seam to learn the plan's runs and its probe cost, so the
+        apply assertions can measure the WIRE (the GETs after the plan), not the sampling."""
+        calls = {"head": 0, "range": 0, "bytes": 0}
+
+        def head(u, headers=None):
+            calls["head"] += 1
+            body = served[u]
+            return len(body), hashlib.sha256(body).hexdigest(), "fixture: published digest"
+
+        def rng(u, s, e, headers=None):
+            calls["range"] += 1
+            calls["bytes"] += e - s + 1
+            return served[u][s:e + 1]
+
+        real = (gl.http_head, gl.http_range)
+        gl.http_head, gl.http_range = head, rng
+        runs = []
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                gl.delta_plan(local, url, runs=runs)
+        finally:
+            gl.http_head, gl.http_range = real
+        return runs, calls
+
+    def apply_run(local, url, served, pin="use-served", digest=True):
+        calls = {"head": 0, "range": 0, "bytes": 0}
+
+        def head(u, headers=None):
+            calls["head"] += 1
+            body = served[u]
+            if digest:
+                return len(body), hashlib.sha256(body).hexdigest(), "fixture: published digest"
+            return len(body), None, "fixture publishes no whole-file digest"
+
+        def rng(u, s, e, headers=None):
+            calls["range"] += 1
+            calls["bytes"] += e - s + 1
+            body = served[u][s:e + 1]
+            if len(body) != e - s + 1:
+                raise SystemExit(f"fake hub: out-of-range ask {s}-{e}")
+            return body
+
+        real = (gl.http_head, gl.http_range)
+        gl.http_head, gl.http_range = head, rng
+        out = io.StringIO()
+        pin = hashlib.sha256(served[url]).hexdigest() if pin == "use-served" else pin
+        try:
+            with contextlib.redirect_stdout(out):
+                try:
+                    gl.delta_apply(local, url, pin=pin)
+                    return out.getvalue(), None, calls
+                except SystemExit as exc:
+                    return out.getvalue(), str(exc), calls
+        finally:
+            gl.http_head, gl.http_range = real
+
+    with tempfile.TemporaryDirectory() as d:
+        url = "http://fixture.invalid/serve.gguf"
+
+        def tensor_span(path):
+            g = gl.parse_gguf(path)
+            return g["data_start"] + g["tensors"]["mlp.gate"][2], g["tensor_info"]["mlp.gate"]["span"]
+
+        def flip(path, name):
+            g = gl.parse_gguf(path)
+            off = g["data_start"] + g["tensors"][name][2]
+            data = bytearray(open(path, "rb").read())
+            data[off + 7] ^= 0xA5
+            open(path, "wb").write(data)
+            return bytes(data)
+
+        # 1. header edit: same tensors, grown header — the FETCH is the header diff, the shifted
+        #    tensors are copied from disk. Wire = the plan's probe reads + its fetches (measured).
+        a1 = os.path.join(d, "a1.gguf")
+        b1 = os.path.join(d, "b1.gguf")
+        build_gguf(a1, plan, kv_small)
+        build_gguf(b1, plan, kv_big)
+        served1 = open(b1, "rb").read()
+        total1 = len(served1)
+        runs1, probe1 = pre_plan(a1, url, {url: served1})
+        fetch1 = sum(r["len"] for r in runs1 if r["src"] is None)
+        out, rc, calls = apply_run(a1, url, {url: served1})
+        if rc is not None or open(a1, "rb").read() != served1:
+            fails.append(f"--delta-apply on a header edit did not land the served bytes (rc={rc}): "
+                         f"{out[-200:]!r}")
+        elif calls["bytes"] != probe1["bytes"] + fetch1:
+            fails.append(f"--delta-apply wire {calls['bytes']:,} B != plan probes {probe1['bytes']:,} "
+                         f"+ fetches {fetch1:,} B — the wire must be exactly the plan's reads")
+        elif fetch1 >= total1 * 0.25:
+            fails.append(f"the plan fetches {fetch1:,} B of a {total1:,} B header-edit pair — the "
+                          "shifted tensors should be copied from disk, not fetched")
+
+        # 2. ONE changed tensor: the FETCH is exactly that tensor's span, nothing else.
+        a2 = os.path.join(d, "a2.gguf")
+        build_gguf(a2, plan, kv_small)
+        good2 = open(a2, "rb").read()
+        served2 = bytearray(good2)
+        off_gate, len_gate = tensor_span(a2)
+        served2[off_gate + 7] ^= 0xA5
+        served2 = bytes(served2)
+        runs2, probe2 = pre_plan(a2, url, {url: served2})
+        fetch2 = sum(r["len"] for r in runs2 if r["src"] is None)
+        out, rc, calls = apply_run(a2, url, {url: served2})
+        if rc is not None or open(a2, "rb").read() != served2:
+            fails.append(f"--delta-apply on one changed tensor did not land the served bytes "
+                         f"(rc={rc}): {out[-200:]!r}")
+        elif calls["bytes"] != probe2["bytes"] + fetch2:
+            fails.append(f"--delta-apply wire {calls['bytes']:,} B != plan probes "
+                         f"{probe2['bytes']:,} + fetches {fetch2:,} B")
+        elif fetch2 != len_gate:
+            fails.append(f"--delta-apply on one changed tensor fetched {fetch2:,} B — the plan "
+                         f"must name exactly the tensor's span {len_gate:,} B")
+
+        # 3. whole file already correct: early exit with zero range GETs.
+        a3 = os.path.join(d, "a3.gguf")
+        build_gguf(a3, plan, kv_small)
+        served3 = open(a3, "rb").read()
+        out, rc, calls = apply_run(a3, url, {url: served3})
+        if rc is not None or "nothing to fetch" not in out or calls["range"] != 0:
+            fails.append(f"--delta-apply on a whole file did not early-exit with zero range GETs "
+                         f"(rc={rc}, {calls['range']} GETs): {out[-160:]!r}")
+
+        # 4. no digest, no pin: refused before any range GET.
+        out, rc, calls = apply_run(a3, url, {url: served3}, digest=False, pin=None)
+        if rc is None or "no whole-file digest" not in rc or calls["range"] != 0:
+            fails.append(f"no authority did not refuse before fetching: {rc!r}")
+
+        # 5. a pin the served bytes cannot produce: refused after writing, live untouched.
+        live = os.path.join(d, "live.gguf")
+        build_gguf(live, plan, kv_small)
+        flip(live, "mlp.gate")
+        before = open(live, "rb").read()
+        served5 = open(os.path.join(d, "served5.gguf"), "wb")
+        build_gguf(served5.name, plan, kv_small)
+        served5.close()
+        out, rc, _ = apply_run(live, url, {url: open(served5.name, "rb").read()}, pin="a" * 64)
+        if rc is None or "NOT the authority" not in rc:
+            fails.append(f"an unproducible pin did not refuse: {rc or out[:120]!r}")
+        if open(live, "rb").read() != before:
+            fails.append("a refused --delta-apply CHANGED the live file — the clone's whole point")
+        if os.path.exists(live + ".delta"):
+            fails.append("a refused --delta-apply left its staging clone behind")
+
+        # 6. every tensor changed: refused as a download, before any write.
+        a6 = os.path.join(d, "a6.gguf")
+        build_gguf(a6, plan, kv_small)
+        served6 = bytearray(open(a6, "rb").read())
+        for nm in ("tok.weight", "mlp.gate", "mlp.down"):
+            g = gl.parse_gguf(a6)
+            served6[g["data_start"] + g["tensors"][nm][2] + 7] ^= 0xA5
+        out, rc, _ = apply_run(a6, url, {url: bytes(served6)})
+        if rc is None or "refused" not in rc.lower():
+            fails.append(f"a full-requantization plan did not refuse as a download: {rc or out[:120]!r}")
+        if open(a6, "rb").read() == bytes(served6) or os.path.exists(a6 + ".delta"):
+            fails.append("--delta-apply touched the file a >=75% plan refused")
+
+    notes.append("--delta-apply fixture claims: a header edit fetches the header diff and copies the "
+                 "shifted tensors (< 25% wire on a 2 MB fixture pair); one changed tensor costs "
+                 "exactly its span on the wire; a whole file early-exits with zero range GETs; no "
+                 "authority refuses before fetching; an unproducible pin refuses AFTER writing with "
+                 "the live file byte-identical and no .delta clone; and an all-tensors plan refuses "
+                 "as a download before any write — the plan is sampling, the whole-file sha256 is "
+                 "the sole authority.")
+    return fails, notes
+
+
 def probe_sections() -> int:
     fails = []
     # the safetensors probe carries its own fixtures: it always runs, so a stale safetensors
@@ -1725,6 +1922,13 @@ def probe_sections() -> int:
     rpf, rpn = repair_claims(TOOL)
     fails += rpf
     for line in rpn:
+        print(line)
+
+    # 16. --delta-apply: the executor of --delta-plan — fetch the plan's ranges, copy the
+    #     proven tensors, land only when the whole result hashes to the authority.
+    daf, dan = delta_apply_claims(TOOL)
+    fails += daf
+    for line in dan:
         print(line)
 
     if fails:

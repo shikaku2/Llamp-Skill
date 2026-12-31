@@ -59,6 +59,15 @@ Reader — the gguf-sections half
                                            the --sha256 given, else the digest the server
                                            publishes; no authority, a hash miss, or a crash
                                            all leave the live file byte-identical
+  gguf-llamp --delta-apply FILE URL [--sha256 HEX]  RUN the --delta-plan: fetch ONLY the ranges
+                                           it names (changed tensors whole, edited header
+                                           bytes), copy the proven tensors from the disk file,
+                                           assembling onto a copy-on-write clone — the whole-file
+                                           sha256 (the --sha256 given, else the server's digest)
+                                           is the sole authority: the samples that call a tensor
+                                           unchanged are a guess, and a result that does not
+                                           hash to the authority is discarded with the live file
+                                           untouched. Wire = what the plan fetches, not the file
   gguf-llamp --groups FILE|DIR|URL [SUBSTR …]  tensors rolled up by tower/component: which
                                            part of a checkpoint costs how many bytes, and
                                            which layers differ in shape from their neighbours
@@ -303,6 +312,7 @@ import re
 import shutil
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 from fractions import Fraction
@@ -1798,8 +1808,12 @@ def local_bytes(path, off, length):
     return got
 
 
-def delta_plan(local, url, head=None, rng=None):
+def delta_plan(local, url, head=None, rng=None, runs=None):
     """Report what it would take to bring `local` to the bytes `url` serves — a plan, never a patch.
+
+    When `runs` is a list, the plan is also COLLECTED into it as format-2 runs,
+    {dst, len, src|null}, in dst order covering the whole served file contiguously (copy runs
+    merged, fetch runs split at REPAIR_PIECE) — the shape --delta-apply executes.
 
     The rules are the ones the delta work measured at 37 GB scale (the Strata planner's, distilled):
     the same tensor NAME SET with the same dims and dtype is the patchable pair — names differing
@@ -1884,8 +1898,14 @@ def delta_plan(local, url, head=None, rng=None):
         probe_bytes += take
         if rng(url, start, start + take - 1) != local_bytes(local, start, take):
             head_fetch += take
+            if runs is not None:
+                runs.append({"dst": start, "len": take, "src": None})
+        elif runs is not None:
+            runs.append({"dst": start, "len": take, "src": start})
     if b["data_start"] > head_cmp:
         head_fetch += b["data_start"] - head_cmp
+        if runs is not None:
+            runs.append({"dst": head_cmp, "len": b["data_start"] - head_cmp, "src": None})
 
     # The payloads in the pinned file's order: a tensor whose own samples match the bytes on disk
     # is copied from where it sits there; a tensor whose bytes or room moved is fetched whole.
@@ -1901,6 +1921,10 @@ def delta_plan(local, url, head=None, rng=None):
                           and a["tensors"][n][2] == b["tensors"][n][2] and span_a[n] == length)
             if not same_place:
                 pad_fetch += off - cursor
+                if runs is not None:
+                    runs.append({"dst": cursor, "len": off - cursor, "src": None})
+            elif runs is not None:
+                runs.append({"dst": cursor, "len": off - cursor, "src": cursor})
         src = a["data_start"] + a["tensors"][n][2]
         if length and span_a[n] == length:
             take = min(DELTA_PROBE, length)
@@ -1917,14 +1941,24 @@ def delta_plan(local, url, head=None, rng=None):
                         break
             if same:
                 copied_n += 1
+                if runs is not None:
+                    runs.append({"dst": off, "len": length, "src": src})
             else:
                 fetched_n += 1
                 tensor_fetch += length
+                if runs is not None:
+                    runs.append({"dst": off, "len": length, "src": None})
         elif length:                              # the pinned file gives this tensor different room
             fetched_n += 1
             tensor_fetch += length
+            if runs is not None:
+                runs.append({"dst": off, "len": length, "src": None})
         cursor = off + length
     tail_fetch = max(rem["total"] - cursor, 0)
+    if runs is not None:
+        if tail_fetch:
+            runs.append({"dst": cursor, "len": tail_fetch, "src": None})
+        runs[:] = delta_runs_finalize(runs)
     fetched = head_fetch + tensor_fetch + pad_fetch + tail_fetch
     total = rem["total"]
 
@@ -2081,6 +2115,153 @@ def repair(local, url, pin=None, head=None, rng=None):
     print(f"  read {human(fetched)} from the server (the whole file — comparing IS reading it); "
           f"wrote {human(written)} in {blocks} block(s) = {written / max(total, 1):.2%} of it, "
           "onto a clone — the live file was never opened for writing")
+    print(f"  {local} now hashes {got} == the authority. It is the pinned file")
+
+
+def delta_runs_finalize(runs):
+    """The plan's runs in apply shape: copy runs that are consecutive in BOTH files merge into
+    one, fetch runs split at REPAIR_PIECE so every ranged GET is the same 32 MiB shape the
+    repair walk and Strata's own downloads use."""
+    merged = []
+    for r in runs:
+        m = merged[-1] if merged else None
+        if m and m["src"] is not None and r["src"] is not None and \
+                r["dst"] == m["dst"] + m["len"] and r["src"] == m["src"] + m["len"]:
+            m["len"] += r["len"]
+            continue
+        merged.append(dict(r))
+    out = []
+    for r in merged:
+        if r["src"] is None:
+            off, left = r["dst"], r["len"]
+            while left > 0:
+                take = min(REPAIR_PIECE, left)
+                out.append({"dst": off, "len": take, "src": None})
+                off += take
+                left -= take
+        else:
+            out.append(r)
+    return out
+
+
+def delta_apply(local, url, pin=None, head=None, rng=None):
+    """RUN the --delta-plan: fetch ONLY the ranges the plan names, copy the proven tensors from
+    the disk file, and assemble the result onto a copy-on-write clone.
+
+    The plan is the sampling planner's (see --delta-plan): same tensor names+dim+dtype, samples
+    decide per tensor COPY-from-disk vs FETCH-whole, header edits fetched at chunk granularity.
+    The samples are a GUESS — a change sitting where no probe looked survives them — so the sole
+    authority is the whole-file SHA-256: the caller's --sha256 pin, else the digest the server
+    publishes. A finished clone that does not hash to it is removed and the live file stands
+    byte-identical, exactly like --repair's refusals; the plan's failures cost a fetch, never a
+    wrong model. The live file is never opened for writing: the clone (CoW where the filesystem
+    has it) is written run by run, fsynced, and os.replace()d in only after the hash closes.
+    The wire is the plan's fetch (changed tensors whole + edited header bytes), NOT the file:
+    one changed tensor of 37.6 GB costs that tensor, and --repair's compare-read costs the
+    whole file because it has no plan to trust. The disk write IS the whole assembled file —
+    reused bytes have moved, so they are written at their new places.
+    """
+    head = head or http_head          # the same call-time seam as --delta-plan and --repair
+    rng = rng or http_range
+    if is_url(local):
+        raise SystemExit("--delta-apply FILE URL: the first argument is the file ON DISK to "
+                         "patch, the second the URL whose bytes it should become")
+    if not is_url(url):
+        raise SystemExit(f"{url}: not an http(s) URL — --delta-apply patches the file on disk "
+                         "from bytes on a server; two local files are blockpatch's job")
+    if pin is not None:
+        pin = pin.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", pin):
+            raise SystemExit(f"--sha256 {pin!r}: not a 64-hex sha256")
+    total, published, pub_how = head(url)
+    expected = pin or published
+    if not expected:
+        raise SystemExit(f"{url}: publishes no whole-file digest and no --sha256 pin was given "
+                         "— a patch with no digest to end on is a download pretending to be "
+                         "cheap; give --sha256")
+    if pin and published and pin != published:
+        print(f"  note: the caller's pin and the server's published digest ({pub_how}) differ; "
+              f"the caller's pin {pin} is the authority this patch ends on")
+    loc_size = os.path.getsize(local)
+    loc_sha = file_sha256(local) if loc_size == total else None
+    if loc_sha and loc_sha == expected:
+        print("delta-apply\n  the file on disk is already those bytes (whole-file digests equal): "
+              "nothing to fetch, nothing to write")
+        return
+
+    runs = []
+    delta_plan(local, url, head=head, rng=rng, runs=runs)
+    if not runs:
+        raise SystemExit("refused: the plan fetches nothing, yet the whole-file digests differ — "
+                         "the change sits exactly where no probe looked. There is no client-side "
+                         "oracle for that; download")
+    fetched_plan = sum(r["len"] for r in runs if r["src"] is None)
+    for r in runs:
+        if r["src"] is not None and r["src"] + r["len"] > loc_size:
+            raise SystemExit(f"internal: the plan copies {r['src'] + r['len']:,} B, past the "
+                             f"{loc_size:,} B disk file")
+
+    print(f"\ndelta-apply\n  authority sha256 {expected}" + ("" if pin else f"  ({pub_how})")
+          + f"\n  plan: {len(runs)} runs, {human(fetched_plan)} fetched = "
+          f"{fetched_plan / max(total, 1):.1%} of the pinned file "
+          f"(a re-download fetches {human(total)})")
+    tmp = local + ".delta"
+    _cow_clone(local, tmp)
+    t0 = time.monotonic()
+    fetched = copied = gets = 0
+    try:
+        pos = 0
+        with open(local, "rb") as s, open(tmp, "r+b") as out:
+            for r in runs:
+                if r["dst"] != pos:
+                    raise SystemExit(f"internal: plan gap at {pos:,}")   # builder invariant
+                pos += r["len"]
+                out.seek(r["dst"])
+                if r["src"] is None:
+                    body = rng(url, r["dst"], r["dst"] + r["len"] - 1)
+                    if len(body) != r["len"]:
+                        raise SystemExit(f"the server sent {len(body)} B of the range "
+                                         f"{r['dst']:,}-{r['dst'] + r['len'] - 1:,}, not {r['len']:,}")
+                    out.write(body)
+                    fetched += r["len"]
+                    gets += 1
+                    print(f"\r  {os.path.basename(local)}: {human(fetched)} fetched (of "
+                          f"{human(fetched_plan)} the plan names)   ", end="", flush=True)
+                else:
+                    s.seek(r["src"])
+                    left = r["len"]
+                    while left > 0:
+                        chunk = s.read(min(4 << 20, left))
+                        if not chunk:
+                            raise SystemExit(f"the disk file ends inside the copy run at "
+                                             f"byte {r['dst'] + r['len'] - left:,}")
+                        out.write(chunk)
+                        left -= len(chunk)
+                    copied += r["len"]
+        print()
+        with open(tmp, "r+b") as out:
+            out.truncate(total)          # the served file may be shorter than the disk file
+            out.flush()
+            os.fsync(out.fileno())
+        got = file_sha256(tmp)
+        dur = time.monotonic() - t0
+        if got != expected:
+            os.unlink(tmp)
+            raise SystemExit(f"refused: after fetching {human(fetched)} in {gets} GET(s) and "
+                             f"copying {human(copied)}, the result hashes to {got}, NOT the "
+                             f"authority {expected}. The live file stands untouched and the "
+                             f"staging clone is removed. The samples were a guess; this hash is "
+                             f"the proof — the server's bytes do not produce the pinned file, "
+                             f"the URL is not the pin's source, or the pin is wrong")
+        os.replace(tmp, local)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)            # a failed patch: the live file never saw a write
+        raise
+    print(f"  wire {human(fetched)} in {gets} ranged GET(s) = {fetched / max(total, 1):.1%} of "
+          f"the pinned file; copied {human(copied)} from the disk file; wrote "
+          f"{human(fetched + copied)} onto a clone in {dur:.1f} s — the live file was never "
+          "opened for writing")
     print(f"  {local} now hashes {got} == the authority. It is the pinned file")
 
 
@@ -3678,6 +3859,19 @@ def reader_main(args):
                              "disk first, the URL whose bytes it should become; the digest is "
                              "taken from the server's published whole-file digest when omitted")
         repair(args[0], args[1], pin=pin)
+    elif mode == "--delta-apply":
+        pin = None
+        if "--sha256" in args:
+            i = args.index("--sha256")
+            if i + 1 >= len(args):
+                raise SystemExit(f"usage: {PROG} --delta-apply FILE URL --sha256 HEX")
+            pin = args[i + 1]
+            args = args[:i] + args[i + 2:]
+        if len(args) != 2:
+            raise SystemExit(f"usage: {PROG} --delta-apply FILE URL [--sha256 HEX] — the file on "
+                             "disk first, the URL whose bytes it should become; the plan decides "
+                             "what is fetched, the digest is the authority the result must hash to")
+        delta_apply(args[0], args[1], pin=pin)
     elif mode == "--block-sizes":
         if not args:
             raise SystemExit(f"usage: {PROG} --block-sizes FILE|DIR|URL [SUBSTR …]")
